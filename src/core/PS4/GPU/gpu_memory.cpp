@@ -1,5 +1,5 @@
 #include "gpu_memory.h"
-
+#include <atomic>
 #include <xxh3.h>
 
 #include "common/singleton.h"
