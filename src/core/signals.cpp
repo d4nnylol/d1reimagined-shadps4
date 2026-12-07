@@ -12,7 +12,9 @@
 #include "common/assert.h"
 #include "common/d1_serials.h"
 #include "common/decoder.h"
+#include "common/logging/log.h"
 #include "common/memory_patcher.h"
+#include "common/path_util.h"
 #include "common/signal_context.h"
 #include "core/cpu_patches.h" // Windows static guest red-zone protection
 #include "core/libraries/kernel/kernel.h"
@@ -44,6 +46,41 @@ static bool D1CleanExit() {
         return std::strcmp(v, "0") != 0;
     }
     return Core::IsSupportedD1Build();
+}
+
+/// D1: an unhandled fault is also written straight to d1_crash.txt in the log folder (the
+/// asynchronous log may never reach the disk: the process ends right after). The call stack is
+/// the faulting thread's (a vectored handler runs on it), as module+offset for the PDB.
+static void D1WriteCrashFile(DWORD code, PVOID address) {
+    const auto path = Common::FS::GetUserPath(Common::FS::PathType::LogDir) / "d1_crash.txt";
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    const auto where = [](const void* pc) {
+        HMODULE mod{};
+        char name[MAX_PATH]{"?"};
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               static_cast<LPCSTR>(pc), &mod)) {
+            GetModuleFileNameA(mod, name, MAX_PATH);
+            const char* base = std::strrchr(name, '\\');
+            return fmt::format("{}+{:#x}", base ? base + 1 : name,
+                               reinterpret_cast<uintptr_t>(pc) - reinterpret_cast<uintptr_t>(mod));
+        }
+        return fmt::format("{}", pc);
+    };
+    std::string text =
+        fmt::format("code {:#x} at {} thread {}\n", code, where(address), GetCurrentThreadId());
+    void* frames[62]{};
+    const USHORT count = RtlCaptureStackBackTrace(0, 62, frames, nullptr);
+    for (USHORT i = 0; i < count; ++i) {
+        text += fmt::format("  {}\n", where(frames[i]));
+    }
+    DWORD written = 0;
+    WriteFile(f, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+    CloseHandle(f);
 }
 
 static bool D1GuestFaultDump() {
@@ -261,8 +298,10 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
         // path removes its SIGILL handler, then executes ud2); on the console the process ends.
         const bool guest_ud2 = g_curthread != nullptr && code == EXCEPTION_ILLEGAL_INSTRUCTION &&
                                address != nullptr && std::memcmp(address, "\x0F\x0B", 2) == 0;
+        D1WriteCrashFile(code, address);
         LOG_CRITICAL(Debug, "Unhandled Exception code {:#x} at {}{}", code, address,
                      guest_ud2 ? " (the guest's own fatal-error ud2: it ended itself)" : "");
+        Common::Log::Flush();
         Common::Singleton<Core::Emulator>::Instance()->Shutdown();
         if (g_curthread != nullptr && D1CleanExit()) {
             // D1: end the process here with the exception code, as Windows would, without handing
