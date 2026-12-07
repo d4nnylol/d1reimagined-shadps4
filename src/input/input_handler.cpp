@@ -537,7 +537,7 @@ void ParseInputConfig(const std::string game_id = "") {
                     {"rightjoystick", rightjoystick_deadzone},
                     {"l2", lefttrigger_deadzone},
                     {"r2", righttrigger_deadzone},
-            };
+                };
             output_gamepad_id = output_gamepad_id == -1 ? 1 : output_gamepad_id;
 
             if (auto it = deadzone_map.find(device); it != deadzone_map.end()) {
@@ -1047,8 +1047,17 @@ void ActivateOutputsFromInputs() {
         }
 
         // Update all outputs
+        // D1: as one controller state, as a pad reports buttons pressed together
+        // (output_arrays has 9 entries, the controllers 5: the others never change a pad)
+        GameController* const d1_pad = i < 5 ? ControllerOutput::controllers[i] : nullptr;
+        if (d1_pad) {
+            d1_pad->BeginBatch();
+        }
         for (auto& it : output_arrays[i].data) {
             it.FinalizeUpdate(i);
+        }
+        if (d1_pad) {
+            d1_pad->EndBatch();
         }
     }
 }

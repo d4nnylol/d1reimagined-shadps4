@@ -85,6 +85,7 @@ constexpr std::array<u8, 7> CursorSpan = {0x41, 0x8B, 0x9F, 0x10, 0x02, 0x00, 0x
 std::atomic<int> g_probe_hits{0};
 float g_sensitivity = 1.0f;
 bool g_absolute = false; // D1 (Platinum Banner): D1_MOUSE_CURSOR_ABS
+bool g_recentre = false; // D1: D1_MOUSE_CURSOR_RECENTRE
 float g_space_w = 0.0f;
 float g_space_h = 0.0f;
 
@@ -290,6 +291,23 @@ void PS4_SYSV_ABI MoveCursor(D1DetourRegisters* regs, u64) {
     }
     last = now;
     have_last = true;
+    // D1_MOUSE_CURSOR_RECENTRE=1: the menu cursor moves by the host pointer's motion, so a host
+    // pointer stopped at a screen edge stopped the game's cursor short of its own edge (parts of
+    // a menu were out of reach unless the mouse moved fast). While the game has focus the hidden
+    // host pointer goes back to the window's centre each update, as mouse look does, so there is
+    // always room to move. (D1_MOUSE_CURSOR_ABS returns above and never gets here.)
+    if (g_recentre && GameHasFocus()) {
+        RECT rect{};
+        HWND window = GetForegroundWindow();
+        if (GetClientRect(window, &rect)) {
+            POINT centre{(rect.right - rect.left) / 2, (rect.bottom - rect.top) / 2};
+            ClientToScreen(window, &centre);
+            if (centre.x != now.x || centre.y != now.y) {
+                SetCursorPos(centre.x, centre.y);
+                last = centre;
+            }
+        }
+    }
 }
 bool CursorActive() {
     const u64 tick = g_cursor_tick.load(std::memory_order_acquire);
@@ -437,6 +455,13 @@ Key Either(Key a, Key b) {
 /// 01.29's ActionMerge: merge the mouse buttons into the selected pad's controls, keeping the pad.
 void PS4_SYSV_ABI MergeButtons(D1DetourRegisters*, u64) {
     static std::array<Key, 21> previous{};
+    // D1: what this merge wrote into each action last time. When the pad builder does not rewrite
+    // an action in a frame (on spawn, after the Ghost is put away), the record still holds that
+    // write, and reading its frame count back as "the pad holds it" latched aim on for good. A
+    // record equal to our own last write is our echo, not the pad: a pad that really holds the
+    // control rewrites it each frame with a new held time.
+    static std::array<std::array<u8, 12>, 21> written{};
+    static std::array<bool, 21> wrote{};
     auto* record = reinterpret_cast<u8*>(MemoryPatcher::g_eboot_address + PlayerZeroInputRecord);
     const bool menu = CursorActive();
     const auto buttons = SampleButtons();
@@ -459,7 +484,13 @@ void PS4_SYSV_ABI MergeButtons(D1DetourRegisters*, u64) {
         float value;
         std::memcpy(&held, action, 2);
         std::memcpy(&value, action + 8, 4);
-        const bool down = action[2] != 0 || mouse[i].frames != 0;
+        const bool echo =
+            wrote[i] && std::memcmp(action, written[i].data(), written[i].size()) == 0;
+        if (echo) {
+            held = 0;
+            value = 0.0f;
+        }
+        const bool down = (!echo && action[2] != 0) || mouse[i].frames != 0;
         Key merged{};
         merged.frames = down ? static_cast<u8>(std::min(255, previous[i].frames + 1)) : 0;
         merged.held_ms = down ? std::max(held, mouse[i].held_ms) : 0;
@@ -474,6 +505,8 @@ void PS4_SYSV_ABI MergeButtons(D1DetourRegisters*, u64) {
         }
         std::memcpy(action + 8, &value, 4);
         previous[i] = merged;
+        std::memcpy(written[i].data(), action, written[i].size());
+        wrote[i] = true;
     }
 }
 /// The engine's KBM layer: write the 104 keys after the builder cleared them, and enable the layer.
@@ -586,6 +619,7 @@ void Install() {
     g_ads_sensitivity = EnvFloat("D1_MOUSE_ADS_SENS", 1.0f);
     g_invert_y = EnvOn("D1_MOUSE_INVERT_Y");
     g_absolute = EnvOn("D1_MOUSE_CURSOR_ABS");
+    g_recentre = EnvOn("D1_MOUSE_CURSOR_RECENTRE");
     if (const char* space = std::getenv("D1_MOUSE_CURSOR_SPACE"); space != nullptr) {
         float w = 0.0f, h = 0.0f;
         if (std::sscanf(space, "%fx%f", &w, &h) == 2 && w > 0.0f && h > 0.0f) {
