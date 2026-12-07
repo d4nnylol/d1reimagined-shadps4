@@ -1,9 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <string>
+#include <vector>
 #include <fmt/std.h>
 #include <spdlog/sinks/async_sink.h>
 #include <spdlog/sinks/dup_filter_sink.h>
@@ -107,6 +110,28 @@ static auto UpdateColorLevels(T sink) {
     return sink;
 }
 
+// D1: spdlog throws when a log file can't be opened, and nothing caught it, so shadPS4 aborted
+// (0xc0000409) before it logged a line. Try the log directory, then the temp directory, and
+// otherwise log to the console only.
+static void OpenLogFile(spdlog::details::file_helper& helper, std::string_view filename,
+                        bool truncate) {
+    std::error_code ec;
+    const auto temp_dir = std::filesystem::temp_directory_path(ec);
+    std::vector<std::filesystem::path> dirs{GetUserPath(Common::FS::PathType::LogDir)};
+    if (!ec) {
+        dirs.push_back(temp_dir / "shadPS4");
+    }
+    for (const auto& dir : dirs) {
+        std::filesystem::create_directories(dir, ec);
+        try {
+            helper.open((dir / filename).string(), truncate);
+            return;
+        } catch (const spdlog::spdlog_ex& e) {
+            std::fprintf(stderr, "%s\n", e.what());
+        }
+    }
+}
+
 void Setup(std::string_view shadps4_filename) {
     static std::once_flag already_registered;
 
@@ -139,9 +164,8 @@ void Setup(std::string_view shadps4_filename) {
 
     // Setup file
 
-    g_shad_file_sink = std::make_shared<LogFileSink>(
-        (GetUserPath(Common::FS::PathType::LogDir) / shadps4_filename).string(), false,
-        EmulatorSettings.GetLogSizeLimit());
+    g_shad_file_sink = std::make_shared<LogFileSink>(EmulatorSettings.GetLogSizeLimit());
+    OpenLogFile(g_shad_file_sink->main_file_helper_, shadps4_filename, false);
     g_shad_file_sink->set_pattern("%^%v%$");
 
     UpdateSinks();
@@ -153,9 +177,8 @@ void Switch(std::string_view game_filename, bool append_log) {
     UpdateLogFlushLevel(EmulatorSettings.GetLogFlushLevel());
 
     g_shad_file_sink->_size_limit = EmulatorSettings.GetLogSizeLimit();
-    g_shad_file_sink->session_file_helper_.open(
-        (GetUserPath(Common::FS::PathType::LogDir) / game_filename).string(),
-        !(append_log || EmulatorSettings.IsLogAppend()));
+    OpenLogFile(g_shad_file_sink->session_file_helper_, game_filename,
+                !(append_log || EmulatorSettings.IsLogAppend()));
 }
 
 void Shutdown() {

@@ -18,11 +18,9 @@ static constexpr unsigned long long UNLIMITED_SIZE = 0;
  */
 class LogFileSink final : public spdlog::sinks::base_sink<std::mutex> {
 public:
-    explicit LogFileSink(const spdlog::filename_t& main_filename, bool truncate = false,
-                         unsigned long long size_limit = UNLIMITED_SIZE)
-        : _size_limit{size_limit} {
-        main_file_helper_.open(main_filename, truncate);
-    }
+    // D1: the caller opens main_file_helper_, so a file that can't be opened doesn't throw here.
+    explicit LogFileSink(unsigned long long size_limit = UNLIMITED_SIZE)
+        : _size_limit{size_limit} {}
 
     spdlog::details::file_helper main_file_helper_;
     spdlog::details::file_helper session_file_helper_;
