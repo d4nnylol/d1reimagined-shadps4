@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <filesystem>
 #include <map>
 #include <string>
 #include <unordered_set>
@@ -351,6 +352,8 @@ const std::map<std::string, u32> string_to_keyboard_key_map = {
 };
 
 void ParseInputConfig(const std::string game_id);
+/// D1: the input config file ParseInputConfig reads for this game (d1-pc.ini with D1_PC_LAYOUT=1).
+std::filesystem::path D1ActiveInputConfigFile(const std::string& game_id);
 
 class InputBinding {
 public:

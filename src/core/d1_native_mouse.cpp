@@ -98,9 +98,10 @@ constexpr float MaxCountsPerFrame = 400.0f; // the re-centring route only
 std::atomic<u64> g_cursor_tick{0};
 bool g_raw = true;
 bool g_menu_esc = false;
-float g_look_sensitivity = 1.0f;
-float g_ads_sensitivity = 1.0f;
-bool g_invert_y = false;
+// D1: atomics, since the F10 panel (D1Video) changes them while the game thread reads them.
+std::atomic<float> g_look_sensitivity{1.0f};
+std::atomic<float> g_ads_sensitivity{1.0f};
+std::atomic<bool> g_invert_y{false};
 MotionAccumulator g_motion;
 std::atomic<int> g_relative{-1}; // the relative mode last asked for: -1 never, 0 off, 1 on
 
@@ -340,7 +341,7 @@ void PS4_SYSV_ABI MouseLook(D1DetourRegisters* regs, u64) {
     if (dx == 0.0f && dy == 0.0f) {
         return; // an idle mouse leaves the stick's look alone
     }
-    const float gain = StickSecondsPerCount * g_look_sensitivity / dt;
+    const float gain = StickSecondsPerCount * g_look_sensitivity.load() / dt;
     const float yaw = LoadFloat(regs->r13 + LookYawRate) - dx * gain;
     const float pitch = LoadFloat(regs->r13 + LookPitchRate) + dy * gain;
     if (std::isfinite(yaw) && std::isfinite(pitch)) {
@@ -370,8 +371,8 @@ void PS4_SYSV_ABI MouseLookRaw(D1DetourRegisters* regs, u64) {
     }
     const auto* aim = reinterpret_cast<const u8*>(regs->r13); // control 0: L2, aim
     const float sensitivity =
-        EffectiveSensitivity(g_look_sensitivity, g_ads_sensitivity, aim[2] != 0);
-    const LookAdd add = LookRates(dx, dy, dt, sensitivity, g_invert_y);
+        EffectiveSensitivity(g_look_sensitivity.load(), g_ads_sensitivity.load(), aim[2] != 0);
+    const LookAdd add = LookRates(dx, dy, dt, sensitivity, g_invert_y.load());
     const float yaw = LoadFloat(regs->r13 + LookYawRate) + add.yaw;
     const float pitch = LoadFloat(regs->r13 + LookPitchRate) + add.pitch;
     if (std::isfinite(yaw) && std::isfinite(pitch)) {
@@ -631,8 +632,8 @@ void Install() {
                 LOG_INFO(Input,
                          "D1 mouse: mouse look in gameplay (player 0, look-rate route, {}; "
                          "sensitivity {}, aiming x{}{})",
-                         g_raw ? "raw input" : "cursor re-centring", g_look_sensitivity,
-                         g_ads_sensitivity, g_invert_y ? ", inverted" : "");
+                         g_raw ? "raw input" : "cursor re-centring", g_look_sensitivity.load(),
+                         g_ads_sensitivity.load(), g_invert_y.load() ? ", inverted" : "");
             } else {
                 LOG_ERROR(Input, "D1 mouse: the look detour was refused");
             }
@@ -645,6 +646,20 @@ void Install() {
     if (EnvOn("D1_MOUSE_PROBE") && !InstallD1Detour(CursorSite, CursorSpan, ProbeCursor)) {
         LOG_ERROR(Input, "D1 mouse probe: the cursor detour was refused");
     }
+}
+
+LookSettings GetLookSettings() {
+    return {g_look_sensitivity.load(), g_ads_sensitivity.load(), g_invert_y.load()};
+}
+
+void SetLookSettings(const LookSettings& settings) {
+    if (std::isfinite(settings.sensitivity) && settings.sensitivity > 0.0f) {
+        g_look_sensitivity.store(settings.sensitivity);
+    }
+    if (std::isfinite(settings.ads_sensitivity) && settings.ads_sensitivity > 0.0f) {
+        g_ads_sensitivity.store(settings.ads_sensitivity);
+    }
+    g_invert_y.store(settings.invert_y);
 }
 
 } // namespace Core::D1NativeMouse

@@ -358,16 +358,22 @@ std::optional<int> parseInt(const std::string& s) {
     }
 };
 
-void ParseInputConfig(const std::string game_id = "") {
-    std::string game_id_or_default =
-        EmulatorSettings.IsUseUnifiedInputConfig() ? "default" : game_id;
-    auto config_file = GetInputConfigFile(game_id_or_default);
+std::filesystem::path D1ActiveInputConfigFile(const std::string& game_id) {
+    auto config_file =
+        GetInputConfigFile(EmulatorSettings.IsUseUnifiedInputConfig() ? "default" : game_id);
     // The window parses this before the executable is loaded, so the build signature cannot be
     // checked here: the title id alone selects the key layout file.
     if (Core::IsDestiny1Serial(game_id) && D1PcLayout::Enabled()) {
+        config_file = config_file.parent_path() / D1PcLayout::FileName;
+    }
+    return config_file;
+}
+
+void ParseInputConfig(const std::string game_id = "") {
+    auto config_file = D1ActiveInputConfigFile(game_id);
+    if (Core::IsDestiny1Serial(game_id) && D1PcLayout::Enabled()) {
         // D1: D1_PC_LAYOUT=1 reads the PC layout, written from the built-in one when missing or
         // when it is an unedited copy of an earlier built-in layout.
-        config_file = config_file.parent_path() / D1PcLayout::FileName;
         bool write = !std::filesystem::exists(config_file);
         if (!write) {
             std::ifstream in(config_file, std::ios::binary);
@@ -537,7 +543,7 @@ void ParseInputConfig(const std::string game_id = "") {
                     {"rightjoystick", rightjoystick_deadzone},
                     {"l2", lefttrigger_deadzone},
                     {"r2", righttrigger_deadzone},
-            };
+                };
             output_gamepad_id = output_gamepad_id == -1 ? 1 : output_gamepad_id;
 
             if (auto it = deadzone_map.find(device); it != deadzone_map.end()) {

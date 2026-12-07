@@ -1069,6 +1069,8 @@ if (ARCHITECTURE STREQUAL "x86_64")
              src/core/d1_frame_rate.h
             src/core/d1_qol.cpp
             src/core/d1_qol.h
+             src/core/d1_controls.cpp
+             src/core/d1_controls.h
              src/core/d1_video.cpp
              src/core/d1_video.h
              src/core/d1_video_config.h
