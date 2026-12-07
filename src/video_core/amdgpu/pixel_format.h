@@ -268,6 +268,9 @@ constexpr NumberConversion MapNumberConversion(const NumberFormat num_fmt,
             // BC4/BC5 have no sRGB variant; no conversion needed (treated as Unorm).
             return NumberConversion::None;
         case DataFormat::FormatBc6:
+        // D1: stored as Unorm (liverpool_to_vk.cpp), converted in the shaders both ways
+        case DataFormat::Format8:
+        case DataFormat::Format8_8:
             return NumberConversion::SrgbToNorm;
         default:
             return NumberConversion::None;
