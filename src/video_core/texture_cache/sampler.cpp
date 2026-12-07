@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/texture_cache/sampler.h"
@@ -11,12 +12,27 @@ namespace VideoCore {
 Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sampler,
                  const AmdGpu::BorderColorBuffer border_color_base, const bool is_depth) {
     using namespace Vulkan;
-    const bool anisotropy_enable = instance.IsAnisotropicFilteringSupported() &&
-                                   (AmdGpu::IsAnisoFilter(sampler.xy_mag_filter) ||
-                                    AmdGpu::IsAnisoFilter(sampler.xy_min_filter));
+    // D1_ANISOTROPY=N (2-16; after eFMann's shadPS4-Bloodborne-DLSS-FSR): mipmapped textures read
+    // with linear filtering get N-times anisotropic filtering (sharper surfaces at an angle).
+    // Depth reads (shadow maps), point-sampled data and textures without mips keep the game's.
+    static const int forced_samples = [] {
+        const char* v = std::getenv("D1_ANISOTROPY");
+        return v ? std::clamp(std::atoi(v), 0, 16) : 0;
+    }();
+    const auto min_filter = sampler.xy_min_filter.Value();
+    const bool force_anisotropy =
+        forced_samples >= 2 && instance.IsAnisotropicFilteringSupported() && !is_depth &&
+        (min_filter == AmdGpu::Filter::Bilinear || min_filter == AmdGpu::Filter::AnisoLinear) &&
+        sampler.mip_filter.Value() != AmdGpu::MipFilter::None && sampler.MaxLod() > 0.0f;
+    const bool anisotropy_enable =
+        instance.IsAnisotropicFilteringSupported() &&
+        (force_anisotropy || AmdGpu::IsAnisoFilter(sampler.xy_mag_filter) ||
+         AmdGpu::IsAnisoFilter(sampler.xy_min_filter));
     const float max_anisotropy =
-        anisotropy_enable ? std::clamp(sampler.MaxAniso(), 1.0f, instance.MaxSamplerAnisotropy())
-                          : 1.0f;
+        !anisotropy_enable ? 1.0f
+        : force_anisotropy ? std::min(std::max(float(forced_samples), sampler.MaxAniso()),
+                                      instance.MaxSamplerAnisotropy())
+                           : std::clamp(sampler.MaxAniso(), 1.0f, instance.MaxSamplerAnisotropy());
     auto border_color = LiverpoolToVK::BorderColor(sampler.border_color_type);
     if (border_color == vk::BorderColor::eFloatCustomEXT &&
         !instance.IsCustomBorderColorSupported()) {
