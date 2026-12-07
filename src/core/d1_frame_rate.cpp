@@ -54,6 +54,7 @@ constexpr u32 UncappedStart = 60;
 
 std::atomic<int> g_setting{-1}; // -1: off
 std::atomic<u64> g_flips{0};
+std::atomic<u32> g_applied{0}; // the rate last written to the game, 0 before the first
 
 template <typename T>
 T Read(uintptr_t addr) {
@@ -103,6 +104,7 @@ void Apply(uintptr_t table, uintptr_t clock, u32 rate) {
     Write<u64>(table + 0x38, rate);
     Write<u64>(table + 0x40, static_cast<u64>(1000000.0 / rate + 0.5));
     Write<float>(clock + 0x08, 1.0f / static_cast<float>(rate));
+    g_applied.store(rate, std::memory_order_relaxed);
 }
 
 void Hold() {
@@ -761,11 +763,21 @@ void SetRate(int fps) {
     }
 }
 
+u32 AppliedRate() {
+    return g_applied.load(std::memory_order_relaxed);
+}
+
 void NoteFlip() {
     g_flips.fetch_add(1, std::memory_order_relaxed);
 }
 
 u32 VblankOverride() {
+    // D1_FLIP_IMMEDIATE presents flips without waiting for a vblank, so the vblank keeps the
+    // configured rate (the game times its loading and menu animations by it).
+    if (const char* immediate = std::getenv("D1_FLIP_IMMEDIATE");
+        immediate != nullptr && std::strcmp(immediate, "1") == 0) {
+        return 0;
+    }
     // The presenter starts before patches are installed. D1 Video needs headroom for every live
     // choice; its game cadence still limits presentation. D1_VIDEO=0 retains the env-only mode.
     const char* video = std::getenv("D1_VIDEO");
