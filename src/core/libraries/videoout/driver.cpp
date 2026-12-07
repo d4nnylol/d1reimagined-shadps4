@@ -9,6 +9,7 @@
 #include "common/debug.h"
 #include "common/thread.h"
 #include "core/d1_frame_rate.h"
+#include "core/d1_frame_time.h"
 #include "core/d1_qol.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
@@ -355,7 +356,8 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     // menu animations by vblanks, so a fast vblank ran them fast; flips on the vblank capped the
     // frame rate at the vblank rate.
     const char* immediate_env = std::getenv("D1_FLIP_IMMEDIATE");
-    const bool immediate = immediate_env != nullptr && std::strcmp(immediate_env, "1") == 0;
+    const bool immediate = (immediate_env != nullptr && std::strcmp(immediate_env, "1") == 0) ||
+                           Core::D1FrameTime::Enabled(); // D1_INTERP presents the same way
     const std::chrono::nanoseconds loop_period =
         immediate ? std::chrono::nanoseconds(1000000) : vblank_period;
     auto next_vblank = std::chrono::steady_clock::now() + vblank_period;

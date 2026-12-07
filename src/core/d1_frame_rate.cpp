@@ -35,6 +35,7 @@
 #include "common/memory_patcher.h"
 #include "core/cpu_patches.h"
 #include "core/d1_frame_rate.h"
+#include "core/d1_frame_time.h"
 #include "core/d1_jump_timing.h"
 #include "core/d1_native_video.h"
 #include "core/d1_video.h"
@@ -740,7 +741,11 @@ void Install() {
     InstallWideViews();
     if (g_setting.load() < 0) {
         const char* s = std::getenv("D1_FPS");
-        if (s != nullptr && *s != '\0') {
+        if (s != nullptr && *s != '\0' && D1FrameTime::Enabled()) {
+            // D1_INTERP keeps the simulation at the patch's fixed rate; a live rate breaks
+            // animations (they keep the tick length they started with).
+            LOG_WARNING(Lib_VideoOut, "D1_FPS={} ignored: D1_INTERP keeps the fixed rate", s);
+        } else if (s != nullptr && *s != '\0') {
             SetRate(std::atoi(s));
         }
     }
@@ -775,7 +780,7 @@ u32 VblankOverride() {
     // D1_FLIP_IMMEDIATE presents flips without waiting for a vblank, so the vblank keeps the
     // configured rate (the game times its loading and menu animations by it).
     if (const char* immediate = std::getenv("D1_FLIP_IMMEDIATE");
-        immediate != nullptr && std::strcmp(immediate, "1") == 0) {
+        (immediate != nullptr && std::strcmp(immediate, "1") == 0) || D1FrameTime::Enabled()) {
         return 0;
     }
     // The presenter starts before patches are installed. D1 Video needs headroom for every live
