@@ -48,7 +48,7 @@ void NativeThread::Exit() {
     tid = 0;
 
 #ifdef _WIN64
-    native_handle = nullptr;
+    // D1: the handle is kept, for HasExited().
     ExitThread(0);
 #else
     // Disable and free the signal stack.
@@ -62,6 +62,14 @@ void NativeThread::Exit() {
         sig_stack_ptr = nullptr;
     }
     pthread_exit(nullptr);
+#endif
+}
+
+bool NativeThread::HasExited() const {
+#ifdef _WIN64
+    return native_handle == nullptr || WaitForSingleObject(native_handle, 0) == WAIT_OBJECT_0;
+#else
+    return true;
 #endif
 }
 

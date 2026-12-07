@@ -26,6 +26,11 @@ public:
 
     void Initialize();
 
+    /// D1: whether the host thread has ended (true if it was never created here). After Exit()
+    /// the thread still runs on its guest stack for a while (Windows' ExitThread runs the DLL
+    /// detach callbacks and may wait for the loader lock there).
+    bool HasExited() const;
+
     uintptr_t GetHandle() {
         return reinterpret_cast<uintptr_t>(native_handle);
     }

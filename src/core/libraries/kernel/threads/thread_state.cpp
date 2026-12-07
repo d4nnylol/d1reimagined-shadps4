@@ -48,7 +48,14 @@ void ThreadState::Collect(Pthread* curthread) {
         std::scoped_lock lk{thread_list_lock};
         for (auto it = gc_list.begin(); it != gc_list.end();) {
             Pthread* td = *it;
-            if (td->tid != TidTerminated) {
+            // D1: a thread that called pthread_exit marks itself terminated and then ends its
+            // host thread while still on its guest stack. Its stack went to the spare list at
+            // once, the next pthread_create took and zeroed it, and the exiting thread came back
+            // from a wait inside ExitThread onto zeroed frames (SceFiosCallback returning to 0
+            // during loads). The stack is kept until the host thread has really ended.
+            const auto* host = td->GetHostContext();
+            if (td->tid != TidTerminated ||
+                (host && host->native_thr && !host->native_thr->HasExited())) {
                 ++it;
                 continue;
             }
