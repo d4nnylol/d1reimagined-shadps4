@@ -763,6 +763,17 @@ void Install() {
 }
 
 void SetRate(int fps) {
+    // D1: with D1_INTERP the simulation stays at the patch's fixed rate and only rendering goes
+    // faster, so a Frame Rate choice (F10 or Settings -> Display) is kept but not applied: a live
+    // rate breaks animations. Resolution choices are unaffected.
+    if (D1FrameTime::Enabled()) {
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true)) {
+            LOG_INFO(Lib_VideoOut, "D1 frame rate {} not applied: D1_INTERP keeps the fixed rate",
+                     fps);
+        }
+        return;
+    }
     if (fps == 0 || (fps >= 10 && fps <= 1000)) {
         g_setting.store(fps);
     }
