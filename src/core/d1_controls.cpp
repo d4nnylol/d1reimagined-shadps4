@@ -19,48 +19,15 @@
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "core/d1_controls.h"
+#include "core/d1_controls_rewrite.h"
 #include "input/d1_pc_layout.h"
 #include "input/input_handler.h"
 
 namespace Core::D1Controls {
 namespace {
 
-// The game actions the page edits: the pad outputs a key presses (two for a chord).
-struct Action {
-    const char* group;
-    const char* label;
-    std::array<const char*, 2> outputs;
-};
-
-constexpr std::array Actions{
-    Action{"Movement", "Move forward", {"axis_left_y_minus", nullptr}},
-    Action{"Movement", "Move back", {"axis_left_y_plus", nullptr}},
-    Action{"Movement", "Move left", {"axis_left_x_minus", nullptr}},
-    Action{"Movement", "Move right", {"axis_left_x_plus", nullptr}},
-    Action{"Movement", "Jump / confirm (X)", {"cross", nullptr}},
-    Action{"Movement", "Sprint (L3)", {"l3", nullptr}},
-    Action{"Movement", "Crouch / back (O)", {"circle", nullptr}},
-    Action{"Combat", "Fire (R2)", {"r2", nullptr}},
-    Action{"Combat", "Aim (L2)", {"l2", nullptr}},
-    Action{"Combat", "Reload / interact (Square)", {"square", nullptr}},
-    Action{"Combat", "Melee (R1)", {"r1", nullptr}},
-    Action{"Combat", "Grenade (L1)", {"l1", nullptr}},
-    Action{"Combat", "Super (L1 + R1)", {"l1", "r1"}},
-    Action{"Combat", "Switch weapon (Triangle)", {"triangle", nullptr}},
-    Action{"Combat", "Right stick click (R3)", {"r3", nullptr}},
-    Action{"Look (keys)", "Look up", {"axis_right_y_minus", nullptr}},
-    Action{"Look (keys)", "Look down", {"axis_right_y_plus", nullptr}},
-    Action{"Look (keys)", "Look left", {"axis_right_x_minus", nullptr}},
-    Action{"Look (keys)", "Look right", {"axis_right_x_plus", nullptr}},
-    Action{"Emotes and menus", "Emote up", {"pad_up", nullptr}},
-    Action{"Emotes and menus", "Emote down", {"pad_down", nullptr}},
-    Action{"Emotes and menus", "Emote left", {"pad_left", nullptr}},
-    Action{"Emotes and menus", "Emote right", {"pad_right", nullptr}},
-    Action{"Emotes and menus", "Character screen (Options)", {"options", nullptr}},
-    Action{"Emotes and menus", "Ghost / Director (Touchpad)", {"touchpad_center", nullptr}},
-};
-constexpr size_t SuperIndex = 12;
-static_assert(Actions[SuperIndex].outputs[1] != nullptr);
+inline constexpr const auto& Actions = ControlActions;
+constexpr size_t SuperIndex = SuperActionIndex;
 
 // The block the page writes in place of the keyboard lines it read.
 constexpr std::string_view BlockMarker =
@@ -72,10 +39,11 @@ std::filesystem::path config_path;
 std::vector<std::string> other_lines; ///< every line the page does not edit, kept as written
 size_t insert_at = 0;                 ///< where the keyboard block goes among them
 std::array<std::vector<std::string>, Actions.size()> keys;
-int capture_action = -1; ///< the action waiting for a key
-int capture_slot = -1;   ///< the key it replaces (-1: adds one)
-bool dirty = false;      ///< edits to write and apply on the event thread
-bool restore = false;    ///< write the built-in PC layout on the event thread
+int capture_action = -1;      ///< the action waiting for a key
+int capture_slot = -1;        ///< the key it replaces (-1: adds one)
+bool dirty = false;           ///< edits to write and apply on the event thread
+bool restore = false;         ///< write the built-in PC layout on the event thread
+bool confirm_restore = false; ///< two-click confirmation for restoring default keys
 std::string notice;
 std::chrono::steady_clock::time_point capture_end{};
 
@@ -149,6 +117,7 @@ std::string Pretty(const std::string& token) {
 /// Reads the active config: the single-key lines of the actions above become the page's keys.
 void Load() {
     loaded = true;
+    confirm_restore = false;
     config_path = Input::D1ActiveInputConfigFile(GameSerial());
     other_lines.clear();
     for (auto& list : keys) {
@@ -173,9 +142,10 @@ void Load() {
         if (eq != std::string::npos) {
             const std::string output = line.substr(0, eq);
             const std::string input = line.substr(eq + 1);
-            const bool ours = std::any_of(Actions.begin(), Actions.end(), [&](const Action& a) {
-                return a.outputs[1] == nullptr && output == a.outputs[0];
-            });
+            const bool ours =
+                std::any_of(Actions.begin(), Actions.end(), [&](const ControlAction& a) {
+                    return a.outputs[1] == nullptr && output == a.outputs[0];
+                });
             if (ours && IsKeyToken(input)) {
                 if (!have_block) {
                     insert_at = other_lines.size();
@@ -215,35 +185,15 @@ void Load() {
 }
 
 bool Save() {
-    std::string text;
-    for (size_t i = 0; i < other_lines.size(); ++i) {
-        if (i == insert_at) {
-            text += fmt::format("{}\n", BlockMarker);
-            for (size_t a = 0; a < Actions.size(); ++a) {
-                for (const auto& key : keys[a]) {
-                    for (const char* output : Actions[a].outputs) {
-                        if (output) {
-                            text += fmt::format("{} = {}  # {}\n", output, key, Actions[a].label);
-                        }
-                    }
-                }
-            }
-            text += "\n";
-        }
-        text += other_lines[i] + "\n";
-    }
-    std::ofstream out(config_path);
-    out << text;
-    return out.good();
+    const std::string text = RewriteControlsBlock(other_lines, insert_at, keys, BlockMarker);
+    return WriteIniAtomic(config_path, text);
 }
 
 /// Event thread: write the edits and reload the bindings the input handler uses.
 void Apply() {
     bool ok = true;
     if (restore) {
-        std::ofstream out(config_path);
-        out << Input::D1PcLayout::Text;
-        ok = out.good();
+        ok = WriteIniAtomic(config_path, Input::D1PcLayout::Text);
     } else {
         ok = Save();
     }
@@ -404,11 +354,23 @@ void Draw() {
         ImGui::TextDisabled("Saved to %s", config_path.filename().string().c_str());
     }
     if (Input::D1PcLayout::Enabled()) {
-        ImGui::SameLine(ImGui::GetContentRegionMax().x - 170.0f);
-        if (ImGui::Button("Restore default keys", ImVec2(170, 0))) {
-            restore = true;
-            capture_action = capture_slot = -1;
-            notice = "Default keys restored.";
+        if (!confirm_restore) {
+            ImGui::SameLine(ImGui::GetContentRegionMax().x - 170.0f);
+            if (ImGui::Button("Restore default keys", ImVec2(170, 0))) {
+                confirm_restore = true;
+            }
+        } else {
+            ImGui::SameLine(ImGui::GetContentRegionMax().x - 240.0f);
+            if (ImGui::Button("Confirm restore?", ImVec2(145, 0))) {
+                restore = true;
+                confirm_restore = false;
+                capture_action = capture_slot = -1;
+                notice = "Default keys restored.";
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel", ImVec2(85, 0))) {
+                confirm_restore = false;
+            }
         }
     }
 }

@@ -54,10 +54,16 @@ bool mouse_saved = false; // the config had mouse settings: applied on the first
 bool mouse_applied = false;
 int stats_mode = 0; // 0 off, 1 FPS, 2 full
 constexpr std::array<const char*, 3> StatsNames = {"Off", "FPS only", "Full"};
-// The game's own field-of-view override: degrees, -1 (shipped) = the camera tag's value. Read by
+bool fov_touched = false; // only write 0x18DCA70 override when custom FOV is enabled or unticked
 // 0x526FE0 each time the camera director takes the view's field of view (0x8F030A, 0x8F3EF7).
+// Build 56578 camera-director / FOV provenance (cross-referenced from 56578 eboot disassembly):
+//   0x18DCA70 FovOverride: global degree float read by FUN_00526FE0 (-1 = use camera tag value)
+//   0x8F0300  FovCheck / 0x8F0308 FovSkipJump: director test before applying FUN_00526FE0 result
+//   0x26B0A28 CameraSettingsHandle, 0x26B0800 default object, 0x1A238A0 handle registry
+//   (FUN_00526F80)
 constexpr u64 FovOverride = 0x18DCA70;
 constexpr float FovMin = 50.0f, FovMax = 120.0f;
+// The game's own field-of-view override: degrees, -1 (shipped) = the camera tag's value. Read by
 constexpr std::array<int, 6> Rates = {30, 60, 100, 144, 240, 0};
 constexpr std::array<const char*, 6> RateNames = {"30", "60", "100", "144", "240", "Uncapped"};
 struct Resolution {
@@ -207,22 +213,73 @@ constexpr std::array<u8, 8> FovCheckSpan = {0x49, 0x8B, 0x45, 0x08, 0xF6, 0x40, 
 constexpr u64 CameraSettingsHandle = 0x26B0A28, CameraSettingsDefault = 0x26B0800,
               HandleRegistry = 0x1A238A0;
 
+bool IsReadablePtr(u64 address, size_t size) {
+    if (address < 0x10000 || address + size < address) {
+        return false;
+    }
+#ifdef _WIN32
+    u64 cursor = address;
+    const u64 end = address + size;
+    while (cursor < end) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &info, sizeof(info)) == 0 ||
+            info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 ||
+            (info.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+                             PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) {
+            return false;
+        }
+        cursor = reinterpret_cast<u64>(info.BaseAddress) + info.RegionSize;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+template <typename T>
+bool SafeRead(u64 address, T& out) {
+    if (!IsReadablePtr(address, sizeof(T))) {
+        return false;
+    }
+    std::memcpy(&out, reinterpret_cast<const void*>(address), sizeof(T));
+    return true;
+}
+
 const u8* CameraSettings() {
     const u64 base = MemoryPatcher::g_eboot_address;
-    const s32 h = *reinterpret_cast<const s32*>(base + CameraSettingsHandle);
+    if (base == 0) {
+        return nullptr;
+    }
+    s32 h = -1;
+    if (!SafeRead(base + CameraSettingsHandle, h)) {
+        return nullptr;
+    }
     if (h == -1) {
-        return reinterpret_cast<const u8*>(base + CameraSettingsDefault);
+        return IsReadablePtr(base + CameraSettingsDefault, 0x20)
+                   ? reinterpret_cast<const u8*>(base + CameraSettingsDefault)
+                   : nullptr;
     }
     const s32 hi = h >> 13;
     const u32 bucket = ((static_cast<u32>(hi) >> 18) | 0x3FF) & static_cast<u32>(hi);
     const u64 idx = static_cast<u64>(bucket) << 6;
-    const u64 reg =
-        *reinterpret_cast<const u64*>(*reinterpret_cast<const u64*>(base + HandleRegistry));
-    const u64 pool = *reinterpret_cast<const u64*>(reg + 0x10 + idx);
-    const s64 mask = *reinterpret_cast<const s32*>(reg + 0x34 + idx);
-    const u32 at = static_cast<u32>(h & 0x1FFF) * *reinterpret_cast<const u32*>(reg + 0x30 + idx);
-    const u64 gen = mask & *reinterpret_cast<const u64*>(pool + 8 + at);
-    return reinterpret_cast<const u8*>(pool + at - gen);
+    u64 reg_ptr = 0;
+    u64 reg = 0;
+    u64 pool = 0;
+    s32 mask32 = 0;
+    u32 stride = 0;
+    if (!SafeRead(base + HandleRegistry, reg_ptr) || !SafeRead(reg_ptr, reg) ||
+        !SafeRead(reg + 0x10 + idx, pool) || !SafeRead(reg + 0x34 + idx, mask32) ||
+        !SafeRead(reg + 0x30 + idx, stride)) {
+        return nullptr;
+    }
+    const u32 at = static_cast<u32>(h & 0x1FFF) * stride;
+    u64 raw_gen = 0;
+    if (!SafeRead(pool + 8 + at, raw_gen)) {
+        return nullptr;
+    }
+    const u64 gen = static_cast<u64>(static_cast<s64>(mask32)) & raw_gen;
+    const u64 addr = pool + at - gen;
+    return IsReadablePtr(addr, 0x20) ? reinterpret_cast<const u8*>(addr) : nullptr;
 }
 
 // A flagged view whose FOV equals the director's own last write (landing, emotes) is not a
@@ -244,8 +301,12 @@ void PS4_SYSV_ABI ScaleFirstPersonFov(D1DetourRegisters* regs, u64) {
     const u64 view = *reinterpret_cast<const u64*>(regs->r13 + 8);
     if (view != 0 && (reinterpret_cast<const u8*>(view)[1] & 0x80) != 0) {
         flagged = true;
+        const u8* settings = CameraSettings();
+        if (settings == nullptr) {
+            return;
+        }
         v = *reinterpret_cast<const float*>(view + 0x30);
-        def = *reinterpret_cast<const float*>(CameraSettings() + 0x18);
+        def = *reinterpret_cast<const float*>(settings + 0x18);
         own = std::abs(v - last_written) <= std::max(1e-5f, last_written * 1e-4f);
         if (!own && std::isfinite(v) && v > 0.0f && std::isfinite(def) && def > 0.0f) {
             ratio = std::clamp(v / def, 0.05f, 2.0f);
@@ -279,9 +340,15 @@ void ApplyFov() {
     if (!fov_detour) {
         return;
     }
+    if (!fov_touched && fov_degrees <= 0.0f) {
+        return;
+    }
     auto* slot = reinterpret_cast<float*>(MemoryPatcher::g_eboot_address + FovOverride);
-    if (fov_degrees <= 0.0f && *slot != -1.0f) {
-        *slot = -1.0f; // the game's own FOV; with a custom one the detour sets the slot each frame
+    if (fov_degrees <= 0.0f) {
+        if (*slot != -1.0f) {
+            *slot = -1.0f; // restore once when unticked; do not overwrite when panel is unused
+        }
+        fov_touched = false;
     }
     ApplyFovEverywhere(fov_degrees > 0.0f);
 }
@@ -517,6 +584,7 @@ void DrawVideoTab() {
         Label("Custom field of view");
         if (ImGui::Checkbox("##fov_custom", &fov_custom)) {
             fov_degrees = fov_custom ? 90.0f : 0.0f;
+            fov_touched = true;
             Save();
         }
         if (fov_custom) {
@@ -538,14 +606,13 @@ void DrawVideoTab() {
     Heading("Upscaling");
     if (presenter) {
         auto& fsr = presenter->GetFsrSettingsRef();
-        bool changed = false;
         Label("AMD FSR 1");
-        changed |= ImGui::Checkbox("##fsr", &fsr.enable);
+        const bool fsr_changed = ImGui::Checkbox("##fsr", &fsr.enable);
         Help("Upscales the game's image to the window with FSR 1. Most useful with a Resolution "
              "below your window's. Applies now.");
         ImGui::BeginDisabled(!fsr.enable);
         Label("FSR sharpening");
-        changed |= ImGui::Checkbox("##rcas", &fsr.use_rcas);
+        const bool rcas_changed = ImGui::Checkbox("##rcas", &fsr.use_rcas);
         ImGui::BeginDisabled(!fsr.use_rcas);
         Label("Sharpening amount");
         // RCAS attenuation: 0 is the sharpest, higher is softer; shown the other way round.
@@ -553,17 +620,28 @@ void DrawVideoTab() {
         if (ImGui::SliderFloat("##rcas_amount", &sharpness, 0.0f, 3.0f, "%.2f")) {
             fsr.rcas_attenuation = 3.0f - sharpness;
         }
-        changed |= ImGui::IsItemDeactivatedAfterEdit();
+        const bool att_changed = ImGui::IsItemDeactivatedAfterEdit();
         ImGui::EndDisabled();
         ImGui::EndDisabled();
-        if (changed) {
+        bool save_fsr = false;
+        if (fsr_changed && !EnvSet("D1_FSR")) {
             EmulatorSettings.SetFsrEnabled(fsr.enable);
+            save_fsr = true;
+        }
+        if (rcas_changed && !EnvSet("D1_RCAS")) {
             EmulatorSettings.SetRcasEnabled(fsr.use_rcas);
+            save_fsr = true;
+        }
+        if (att_changed && !EnvSet("D1_RCAS_STRENGTH")) {
             EmulatorSettings.SetRcasAttenuation(static_cast<int>(fsr.rcas_attenuation * 1000));
+            save_fsr = true;
+        }
+        if (save_fsr) {
             EmulatorSettings.Save();
         }
         if (EnvSet("D1_FSR") || EnvSet("D1_RCAS") || EnvSet("D1_RCAS_STRENGTH")) {
-            Help("D1_FSR, D1_RCAS or D1_RCAS_STRENGTH is set: it wins again at the next start.");
+            Help("D1_FSR, D1_RCAS or D1_RCAS_STRENGTH is set: env-overridden fields are not "
+                 "saved to config.json and apply again at next start.");
         }
     }
 }
