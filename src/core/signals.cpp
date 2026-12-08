@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -12,7 +13,9 @@
 #include "common/assert.h"
 #include "common/d1_serials.h"
 #include "common/decoder.h"
+#include "common/logging/log.h"
 #include "common/memory_patcher.h"
+#include "common/path_util.h"
 #include "common/signal_context.h"
 #include "core/cpu_patches.h" // Windows static guest red-zone protection
 #include "core/libraries/kernel/kernel.h"
@@ -44,6 +47,96 @@ static bool D1CleanExit() {
         return std::strcmp(v, "0") != 0;
     }
     return Core::IsSupportedD1Build();
+}
+
+static bool D1CrashFile() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("D1_CRASH_FILE");
+        return v == nullptr || *v == '\0' || std::strcmp(v, "0") != 0;
+    }();
+    return enabled;
+}
+
+/// D1: the first unhandled fault is written straight to d1_crash.txt in the log folder (the
+/// asynchronous log may never reach disk). Uses a stack buffer and noexcept/try-catch so it cannot
+/// terminate inside SignalHandler, and captures registers + the faulting thread's stack.
+static void D1WriteCrashFile(DWORD code, PVOID address, const EXCEPTION_POINTERS* pExp,
+                             const Libraries::Kernel::Ucontext& ctx) noexcept {
+    if (!D1CrashFile()) {
+        return;
+    }
+    static std::atomic_flag written = ATOMIC_FLAG_INIT;
+    if (written.test_and_set(std::memory_order_relaxed)) {
+        return;
+    }
+    try {
+        const auto path = Common::FS::GetUserPath(Common::FS::PathType::LogDir) / "d1_crash.txt";
+        HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE) {
+            return;
+        }
+        char buf[8192];
+        size_t pos = 0;
+        const auto append = [&]<typename... Args>(fmt::format_string<Args...> fmt_str,
+                                                  Args&&... args) {
+            if (pos >= sizeof(buf)) {
+                return;
+            }
+            const auto res = fmt::format_to_n(buf + pos, sizeof(buf) - pos, fmt_str,
+                                              std::forward<Args>(args)...);
+            pos = std::min(sizeof(buf), pos + static_cast<size_t>(res.out - (buf + pos)));
+        };
+        const auto where = [](const void* pc, char* out, size_t cap) -> const char* {
+            HMODULE mod{};
+            char name[MAX_PATH]{"?"};
+            if (pc != nullptr &&
+                GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   static_cast<LPCSTR>(pc), &mod)) {
+                GetModuleFileNameA(mod, name, MAX_PATH);
+                const char* base = std::strrchr(name, '\\');
+                const auto res = fmt::format_to_n(out, cap - 1, "{}+{:#x}", base ? base + 1 : name,
+                                                  reinterpret_cast<uintptr_t>(pc) -
+                                                      reinterpret_cast<uintptr_t>(mod));
+                *res.out = '\0';
+            } else {
+                const auto res = fmt::format_to_n(out, cap - 1, "{}", pc);
+                *res.out = '\0';
+            }
+            return out;
+        };
+        char where_buf[MAX_PATH + 32];
+        append("code {:#x} at {} thread {}\n", code, where(address, where_buf, sizeof(where_buf)),
+               GetCurrentThreadId());
+        if (pExp != nullptr && pExp->ExceptionRecord != nullptr &&
+            pExp->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+            pExp->ExceptionRecord->NumberParameters >= 2) {
+            const u64 kind = pExp->ExceptionRecord->ExceptionInformation[0];
+            const char* access = kind == 0   ? "read"
+                                 : kind == 1 ? "write"
+                                 : kind == 8 ? "exec"
+                                             : "unknown";
+            append("access={} addr={:#x}\n", access,
+                   pExp->ExceptionRecord->ExceptionInformation[1]);
+        }
+        if (pExp != nullptr && pExp->ContextRecord != nullptr) {
+            const auto& mc = ctx.uc_mcontext;
+            append("rip={:#x} rsp={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} "
+                   "rdi={:#x} rbp={:#x} r12={:#x} r13={:#x} r15={:#x}\n",
+                   mc.mc_rip, mc.mc_rsp, mc.mc_rax, mc.mc_rbx, mc.mc_rcx, mc.mc_rdx, mc.mc_rsi,
+                   mc.mc_rdi, mc.mc_rbp, mc.mc_r12, mc.mc_r13, mc.mc_r15);
+        }
+        void* frames[62]{};
+        const USHORT count = RtlCaptureStackBackTrace(0, 62, frames, nullptr);
+        for (USHORT i = 0; i < count; ++i) {
+            append("  {}\n", where(frames[i], where_buf, sizeof(where_buf)));
+        }
+        DWORD written_bytes = 0;
+        WriteFile(f, buf, static_cast<DWORD>(pos), &written_bytes, nullptr);
+        CloseHandle(f);
+    } catch (...) {
+    }
 }
 
 static bool D1GuestFaultDump() {
@@ -261,6 +354,7 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
         // path removes its SIGILL handler, then executes ud2); on the console the process ends.
         const bool guest_ud2 = g_curthread != nullptr && code == EXCEPTION_ILLEGAL_INSTRUCTION &&
                                address != nullptr && std::memcmp(address, "\x0F\x0B", 2) == 0;
+        D1WriteCrashFile(code, address, pExp, guest_context);
         LOG_CRITICAL(Debug, "Unhandled Exception code {:#x} at {}{}", code, address,
                      guest_ud2 ? " (the guest's own fatal-error ud2: it ended itself)" : "");
         Common::Singleton<Core::Emulator>::Instance()->Shutdown();
