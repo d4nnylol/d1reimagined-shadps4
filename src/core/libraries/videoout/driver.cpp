@@ -356,11 +356,12 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     // menu animations by vblanks, so a fast vblank ran them fast; flips on the vblank capped the
     // frame rate at the vblank rate.
     const char* immediate_env = std::getenv("D1_FLIP_IMMEDIATE");
-    const bool immediate = (immediate_env != nullptr && std::strcmp(immediate_env, "1") == 0) ||
-                           Core::D1FrameTime::Enabled(); // D1_INTERP presents the same way
+    const bool flip_immediate = immediate_env != nullptr && std::strcmp(immediate_env, "1") == 0;
+    const bool immediate_at_boot = flip_immediate || Core::D1FrameTime::Enabled();
     const std::chrono::nanoseconds loop_period =
-        immediate ? std::chrono::nanoseconds(1000000) : vblank_period;
+        immediate_at_boot ? std::chrono::nanoseconds(1000000) : vblank_period;
     auto next_vblank = std::chrono::steady_clock::now() + vblank_period;
+    bool flipped_since_vblank = false;
 
     Common::SetCurrentThreadName("shadPS4:PresentThread");
     Common::SetCurrentThreadRealtime(loop_period);
@@ -387,21 +388,32 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         }
 
         auto& vblank_status = main_port.vblank_status;
+        const bool interp_active = Core::D1FrameTime::ImmediateActive();
+        const bool immediate = flip_immediate || interp_active;
         if (immediate) {
             // D1: every pending flip goes out now; the vblank below only at its own rate.
             if (const auto request = receive_request()) {
                 Flip(request);
                 FRAME_END;
+                flipped_since_vblank = true;
             }
             const auto now = std::chrono::steady_clock::now();
             if (now < next_vblank) {
                 timer.End();
                 continue;
             }
-            // The vblank follows the engine rate D1_FPS holds (guns, camera and animation step
-            // once a vblank by the tick length: at a 60 Hz vblank and 110 ticks a second they
-            // ran at half speed), else the configured rate.
-            const u32 applied = Core::D1FrameRate::AppliedRate();
+            if (!flipped_since_vblank) {
+                if (!main_port.is_open) {
+                    DrawBlankFrame();
+                } else if (ImGui::Core::MustKeepDrawing()) {
+                    DrawLastFrame();
+                }
+            }
+            flipped_since_vblank = false;
+            // Under D1_INTERP, simulation stays at 60 Hz so vblank keeps configured vblank_period.
+            // Under standalone D1_FLIP_IMMEDIATE + D1_FPS, vblank follows AppliedRate() so
+            // vblank-stepped weapons/animations match the held tick rate.
+            const u32 applied = interp_active ? 0 : Core::D1FrameRate::AppliedRate();
             const auto period =
                 applied != 0 ? std::chrono::nanoseconds(1000000000 / applied) : vblank_period;
             next_vblank += period;

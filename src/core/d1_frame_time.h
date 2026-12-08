@@ -10,8 +10,10 @@ namespace Core::D1FrameTime {
 /// after the game's patches are applied.
 void Install();
 
-/// True when D1_INTERP=1 is set: the presenter then presents flips as they arrive, as with
-/// D1_FLIP_IMMEDIATE=1, while the vblank keeps the configured rate.
+/// True when D1_INTERP=1 is set and not blocked by the fixed-clock override check.
 bool Enabled();
+
+/// True while D1_INTERP immediate presentation is active (false before Install or if blocked).
+bool ImmediateActive();
 
 } // namespace Core::D1FrameTime

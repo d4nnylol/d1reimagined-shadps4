@@ -47,10 +47,16 @@
 //             made the gun jitter). Both views (world and first person, switch 0x814ADD
 //             [0x812e5d]) get the same camera: blending only the world view showed the gun twice.
 //             Cuts and respawns are not blended.
-//   shader    0x82F460 [0x82d7e0] (calls 0x7EBEAA / 0x7ECEB7) writes the packet's wrapped times
-//             +0x0C/+0x10/+0x14 (and +0x18) as tick x h: alpha x h is added.
-// Not here (open, as in 01.29): objects and the first-person weapon at the extract (phase 2),
-// display pacing (3), late-latched aim (4). Above 60 FPS characters and the gun still step at 60.
+// Build 56578 provenance: every 56578 VA below was derived from the 56578 eboot by matching
+// the 01.29 frame-rate/clock globals and call graph (56578 VAs vs 01.29 in brackets above):
+//   Clock/record/override: *0x26BC880, *0x26BC888, 0x26C6FD8 (updated by 0x591710/0x591F90),
+//                          0x18DCAA4 (fixed-clock override byte), 0x594A8E (outer jg deadline)
+//   Director/view/getter:  0x4CCA40 -> 0x8EFAB0, *0x273C3E0, 0x814A10 (jobs 0x7EBE7C/0x7ECE89),
+//                          0x52CE65 -> 0x8F4B10, 0x82F460 shader time
+//   Per-frame units:       fades 0x7CE920/0x7D8C30/0x873F50, cloth 0x7F2585/0x7F258F, UI 0x94CE71
+// Tuned/observed constants (empirical in build 56578 playtests):
+//   StallNs = 50 ms (3 ticks at 60 Hz); director dt clamp 0.0005..0.1 s; camera cut thresholds
+//   2.5 units/tick step or (>90 deg turn && >0.5 units/tick step); getter match tol 1e-4.
 
 #include <algorithm>
 #include <array>
@@ -125,20 +131,17 @@ constexpr std::array<u8, 5> ShaderTimeSpanB = {0xE8, 0xA4, 0x25, 0x04, 0x00};
 
 constexpr u64 StallNs = 50'000'000; // no tick for three tick periods
 
-bool g_enabled = false;
-bool g_alpha_one = false; // the fixed-clock override is on: G2+8 belongs to no tick
-bool g_director = false;  // the director's call and return are hooked
-// Camera mode, read live from user/d1-interp-camera.txt (one digit, every 0.5 s):
-//   0 (default) no camera blend and no shader-time add: uncapped frames with the director every
-//     frame. Tested smoothest: turning, panning and emotes.
-//   1 the world view blended, the first-person view live: the gun and the Ghost drawn twice.
-//   2 both views blended (position only): turning, panning and emotes jitter; experimental.
+std::atomic<bool> g_enabled{false};
+std::atomic<bool> g_blocked{false};   // set if fixed-clock override is still on
+std::atomic<bool> g_alpha_one{false}; // the fixed-clock override is on: G2+8 belongs to no tick
+std::atomic<bool> g_director{false};  // the director's call and return are hooked
+std::atomic<bool> g_deadline_patched{false}; // Install wrote the outer-deadline NOPs
+// Camera mode (0 default, or 1/2 via D1_INTERP_CAMERA or user/d1-interp-camera.txt at boot).
+// 0 avoids view/getter/shader-time detours; WatchMode switches mode live only if detours installed.
 std::atomic<int> g_mode{0};
-// Letters after the digit, for testing (also live): L the outer deadline back on (frames locked to
-// the tick again), H the director gets the engine's h instead of wall time, U the unit fixes off
-// (cloth, fades, UI clock as shipped).
-std::atomic<bool> g_deadline_on{false}, g_director_h{false}, g_units_off{false};
-bool g_deadline_patched = false; // Install wrote the nops, so the watcher may restore the jg
+// Optional runtime toggles via user/d1-interp-camera.txt: H forces engine h for director,
+// U disables unit fixes (cloth/fades/UI clock). (Executable code is never rewritten live.)
+std::atomic<bool> g_director_h{false}, g_units_off{false};
 
 template <typename T>
 T Read(uintptr_t addr) {
@@ -424,9 +427,10 @@ void PS4_SYSV_ABI ViewBefore(D1DetourRegisters* regs, u64) {
     const float alpha = AlphaNow(rec);
     tl.alpha = alpha;
     const int mode = g_mode.load(std::memory_order_relaxed);
-    tl.alpha_valid = !g_alpha_one && mode != 0;
+    tl.alpha_valid = !g_alpha_one.load(std::memory_order_relaxed) && mode != 0;
     const uintptr_t cam = Pointer(CameraPtr);
-    if (cam == 0 || g_alpha_one || !g_director || mode == 0) {
+    if (cam == 0 || g_alpha_one.load(std::memory_order_relaxed) ||
+        !g_director.load(std::memory_order_relaxed) || mode == 0) {
         return;
     }
     const Pose live = ReadPose(cam);
@@ -470,17 +474,11 @@ void WatchMode() {
             g_mode.store(ch - '0', std::memory_order_relaxed);
             std::string rest;
             std::getline(in, rest);
-            const bool l = rest.find('L') != std::string::npos;
             const bool dd = rest.find('H') != std::string::npos;
             const bool u = rest.find('U') != std::string::npos;
-            if (l != g_deadline_on.load() && g_deadline_patched) {
-                Write<u16>(Base() + OuterDeadline, l ? 0x507F : 0x9090);
-            }
-            if (l != g_deadline_on.exchange(l) || dd != g_director_h.exchange(dd) ||
-                u != g_units_off.exchange(u)) {
-                LOG_INFO(Lib_VideoOut,
-                         "D1_INTERP: outer deadline {}, director dt {}, unit fixes {}",
-                         l ? "on" : "off", dd ? "h" : "wall time", u ? "off" : "on");
+            if (dd != g_director_h.exchange(dd) || u != g_units_off.exchange(u)) {
+                LOG_INFO(Lib_VideoOut, "D1_INTERP: director dt {}, unit fixes {}",
+                         dd ? "h" : "wall time", u ? "off" : "on");
             }
         }
         if (const int now = g_mode.load(std::memory_order_relaxed); now != last) {
@@ -624,62 +622,93 @@ bool Detour(const char* what, u64 site, std::span<const u8> span, D1DetourCallba
 
 bool Enabled() {
     static const bool on = EnvOn("D1_INTERP");
-    return on;
+    return on && !g_blocked.load(std::memory_order_relaxed);
+}
+
+bool ImmediateActive() {
+    return g_enabled.load(std::memory_order_relaxed) && !g_blocked.load(std::memory_order_relaxed);
 }
 
 void Install() {
-    g_enabled = Enabled();
-    if (!g_enabled || MemoryPatcher::g_game_serial != "CUSA00219") {
+    const bool env_on = Enabled();
+    if (!env_on || MemoryPatcher::g_game_serial != "CUSA00219") {
         return;
     }
-    // The fixed-clock override as this run plays it (the patches are applied by now).
-    g_alpha_one = Read<u8>(Base() + OverrideByte) != 0;
-    if (g_alpha_one) {
-        LOG_WARNING(Lib_VideoOut,
-                    "D1_INTERP: the fixed-clock override byte {:#x} is on (one tick per frame): "
-                    "enable the patch \"engine elapsed-time ticks, fixed-clock override off\". "
-                    "Alpha is 1: nothing is interpolated, the director keeps the engine's h",
-                    OverrideByte);
+    // Check fixed-clock override BEFORE touching OuterDeadline: if still on, uncapping the
+    // deadline would speed up the simulation, so refuse D1_INTERP and fall back cleanly.
+    const bool alpha_one = Read<u8>(Base() + OverrideByte) != 0;
+    g_alpha_one.store(alpha_one, std::memory_order_relaxed);
+    if (alpha_one) {
+        g_blocked.store(true, std::memory_order_relaxed);
+        LOG_ERROR(Lib_VideoOut,
+                  "D1_INTERP: fixed-clock override byte {:#x} is still on (one tick per frame); "
+                  "enable the patch \"engine elapsed-time ticks, fixed-clock override off\". "
+                  "Disabling D1_INTERP so gameplay cannot speed up.",
+                  OverrideByte);
+        return;
     }
+
     // Frames limited by the renderer, not the outer deadline (16.7 or 33.4 ms).
     const uintptr_t deadline = Base() + OuterDeadline;
     if (std::memcmp(reinterpret_cast<const void*>(deadline), OuterDeadlineSpan.data(), 2) == 0) {
         Write<u16>(deadline, 0x9090);
-        g_deadline_patched = true;
+        g_deadline_patched.store(true, std::memory_order_relaxed);
         LOG_INFO(Lib_VideoOut, "D1_INTERP: outer deadline {:#x} off", OuterDeadline);
     } else if (Read<u16>(deadline) == 0x9090) {
         LOG_INFO(Lib_VideoOut, "D1_INTERP: outer deadline {:#x} already off", OuterDeadline);
     } else {
-        LOG_ERROR(Lib_VideoOut, "D1_INTERP: outer deadline {:#x} holds other bytes; left alone",
+        g_blocked.store(true, std::memory_order_relaxed);
+        LOG_ERROR(Lib_VideoOut,
+                  "D1_INTERP: outer deadline {:#x} holds unexpected bytes; refusing D1_INTERP",
                   OuterDeadline);
+        return;
     }
 
-    if (!g_alpha_one) {
-        // The director every frame with wall time; its return takes the tick snapshots.
-        g_director = Detour("director call", DirectorCall, DirectorCallSpan, DirectorBefore) &&
-                     Detour("director return", DirectorReturn, DirectorReturnSpan, DirectorAfter);
-        for (size_t i = 0; i < FadeEntries.size(); ++i) {
-            Detour("fade/age entry", FadeEntries[i], FadeSpans[i], FadeH);
+    int init_mode = 0;
+    if (const char* cam = std::getenv("D1_INTERP_CAMERA");
+        cam != nullptr && cam[0] >= '0' && cam[0] <= '2') {
+        init_mode = cam[0] - '0';
+    } else {
+        const auto file =
+            Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "d1-interp-camera.txt";
+        std::ifstream in(file);
+        char ch = 0;
+        if (in.get(ch) && ch >= '0' && ch <= '2') {
+            init_mode = ch - '0';
         }
+    }
+    g_mode.store(init_mode, std::memory_order_relaxed);
+
+    // The director every frame with wall time; its return takes the tick snapshots.
+    g_director.store(
+        Detour("director call", DirectorCall, DirectorCallSpan, DirectorBefore) &&
+            Detour("director return", DirectorReturn, DirectorReturnSpan, DirectorAfter),
+        std::memory_order_relaxed);
+    for (size_t i = 0; i < FadeEntries.size(); ++i) {
+        Detour("fade/age entry", FadeEntries[i], FadeSpans[i], FadeH);
     }
     Detour("cloth load A", ClothLoadA, ClothSpanA, ClothShare, true);
     Detour("cloth load B", ClothLoadB, ClothSpanB, ClothShare, true);
     Detour("UI clock", UiMultiply, UiSpan, UiCarry);
-    Detour("view build A", ViewCallA, ViewCallSpanA, ViewBefore);
-    Detour("view build A done", ViewDoneA, ViewDoneSpanA, ViewDone);
-    Detour("view build B", ViewCallB, ViewCallSpanB, ViewBefore);
-    Detour("view build B done", ViewDoneB, ViewDoneSpanB, ViewDone);
-    Detour("first-person view", FirstPersonSwitch, FirstPersonSpan, FirstPersonView);
-    Detour("camera getter", GetterCall, GetterCallSpan, GetterBefore);
-    Detour("camera getter return", GetterReturn, GetterReturnSpan, GetterAfter);
-    Detour("shader time A", ShaderTimeA, ShaderTimeSpanA, ShaderTimeAfter, true);
-    Detour("shader time B", ShaderTimeB, ShaderTimeSpanB, ShaderTimeAfter, true);
+    if (init_mode != 0) {
+        Detour("view build A", ViewCallA, ViewCallSpanA, ViewBefore);
+        Detour("view build A done", ViewDoneA, ViewDoneSpanA, ViewDone);
+        Detour("view build B", ViewCallB, ViewCallSpanB, ViewBefore);
+        Detour("view build B done", ViewDoneB, ViewDoneSpanB, ViewDone);
+        Detour("first-person view", FirstPersonSwitch, FirstPersonSpan, FirstPersonView);
+        Detour("camera getter", GetterCall, GetterCallSpan, GetterBefore);
+        Detour("camera getter return", GetterReturn, GetterReturnSpan, GetterAfter);
+        Detour("shader time A", ShaderTimeA, ShaderTimeSpanA, ShaderTimeAfter, true);
+        Detour("shader time B", ShaderTimeB, ShaderTimeSpanB, ShaderTimeAfter, true);
+    }
+    g_enabled.store(true, std::memory_order_relaxed);
     std::thread(WatchMode).detach();
     LOG_INFO(Lib_VideoOut,
-             "D1_INTERP: {} of {} sites installed; override {}; director {}; flips presented "
+             "D1_INTERP: {} of {} sites installed (camera mode {}); director {}; flips presented "
              "as they arrive, vblank at the configured rate",
-             g_installed, g_applicable, g_alpha_one ? "on (alpha 1)" : "off (wall-time ticks)",
-             g_director ? "every frame with wall time" : "as shipped (no camera blend)");
+             g_installed, g_applicable, init_mode,
+             g_director.load(std::memory_order_relaxed) ? "every frame with wall time"
+                                                        : "as shipped (no camera blend)");
 }
 
 } // namespace Core::D1FrameTime
