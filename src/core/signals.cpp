@@ -78,12 +78,13 @@ static void D1WriteCrashFile(DWORD code, PVOID address, const EXCEPTION_POINTERS
         }
         char buf[8192];
         size_t pos = 0;
-        const auto append = [&](auto&&... args) {
+        const auto append = [&]<typename... Args>(fmt::format_string<Args...> fmt_str,
+                                                  Args&&... args) {
             if (pos >= sizeof(buf)) {
                 return;
             }
-            const auto res = fmt::format_to_n(buf + pos, sizeof(buf) - pos,
-                                              std::forward<decltype(args)>(args)...);
+            const auto res = fmt::format_to_n(buf + pos, sizeof(buf) - pos, fmt_str,
+                                              std::forward<Args>(args)...);
             pos = std::min(sizeof(buf), pos + static_cast<size_t>(res.out - (buf + pos)));
         };
         const auto where = [](const void* pc, char* out, size_t cap) -> const char* {
