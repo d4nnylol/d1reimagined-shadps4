@@ -3,6 +3,8 @@
 
 #include "input_handler.h"
 
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <list>
@@ -1047,8 +1049,26 @@ void ActivateOutputsFromInputs() {
         }
 
         // Update all outputs
+        // D1_INPUT_BATCH=0|1: batch controller changes per pass so chorded bindings (e.g. L1+R1
+        // Super) reach the game in one pad state. Defaults on with D1_PC_LAYOUT=1, off otherwise.
+        static const bool d1_batch_enabled = [] {
+            const char* v = std::getenv("D1_INPUT_BATCH");
+            if (v != nullptr && *v != '\0') {
+                return std::strcmp(v, "0") != 0;
+            }
+            return D1PcLayout::Enabled();
+        }();
+        // (output_arrays has 9 entries, the controllers 5: the others never change a pad)
+        GameController* const d1_pad =
+            (d1_batch_enabled && i < 5) ? ControllerOutput::controllers[i] : nullptr;
+        if (d1_pad) {
+            d1_pad->BeginBatch();
+        }
         for (auto& it : output_arrays[i].data) {
             it.FinalizeUpdate(i);
+        }
+        if (d1_pad) {
+            d1_pad->EndBatch();
         }
     }
 }
