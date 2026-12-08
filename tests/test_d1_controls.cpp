@@ -66,11 +66,15 @@ TEST(D1ControlsRewriteTest, PreservesMidFileInsertionPointAndWritesAtomically) {
     const auto dir = std::filesystem::temp_directory_path() / "d1_controls_test";
     const auto target = dir / "test.ini";
     ASSERT_TRUE(WriteIniAtomic(target, out));
-    std::ifstream in(target, std::ios::binary);
-    std::string read_back((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    EXPECT_EQ(read_back, out);
+    {
+        std::ifstream in(target, std::ios::binary);
+        std::string read_back((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+        EXPECT_EQ(read_back, out);
+    }
     EXPECT_FALSE(std::filesystem::exists(dir / "test.ini.tmp"));
-    std::filesystem::remove_all(dir);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
 }
 
 } // namespace
