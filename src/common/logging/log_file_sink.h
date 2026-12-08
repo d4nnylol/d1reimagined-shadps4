@@ -24,6 +24,8 @@ public:
 
     spdlog::details::file_helper main_file_helper_;
     spdlog::details::file_helper session_file_helper_;
+    bool main_file_open_ = false;
+    bool session_file_open_ = false;
 
     unsigned long long _size_limit;
 
@@ -32,9 +34,11 @@ protected:
         spdlog::memory_buf_t formatted;
         this->formatter_->format(msg, formatted);
 
-        if (session_file_helper_.filename().empty()) {
+        if (!session_file_open_) {
             // always log in the main file, it shouldnt be too big
-            main_file_helper_.write(formatted);
+            if (main_file_open_) {
+                main_file_helper_.write(formatted);
+            }
         } else if (_current_size < _size_limit || msg.log_level == spdlog::level::critical) {
             session_file_helper_.write(formatted);
             _current_size += formatted.size();
@@ -42,8 +46,12 @@ protected:
     }
 
     void flush_() override {
-        main_file_helper_.flush();
-        session_file_helper_.flush();
+        if (main_file_open_) {
+            main_file_helper_.flush();
+        }
+        if (session_file_open_) {
+            session_file_helper_.flush();
+        }
     }
 
     unsigned long long _current_size = 0;

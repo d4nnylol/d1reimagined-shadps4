@@ -112,24 +112,33 @@ static auto UpdateColorLevels(T sink) {
 
 // D1: spdlog throws when a log file can't be opened, and nothing caught it, so shadPS4 aborted
 // (0xc0000409) before it logged a line. Try the log directory, then the temp directory, and
-// otherwise log to the console only.
-static void OpenLogFile(spdlog::details::file_helper& helper, std::string_view filename,
-                        bool truncate) {
+// otherwise log to the console only. Return open status and whether fallback was used so a
+// failed session file falls back to the main log rather than writing to an unopened helper.
+struct OpenLogResult {
+    bool open = false;
+    bool used_fallback = false;
+    std::string opened_path;
+};
+
+static OpenLogResult OpenLogFile(spdlog::details::file_helper& helper, std::string_view filename,
+                                 bool truncate) {
     std::error_code ec;
     const auto temp_dir = std::filesystem::temp_directory_path(ec);
     std::vector<std::filesystem::path> dirs{GetUserPath(Common::FS::PathType::LogDir)};
     if (!ec) {
         dirs.push_back(temp_dir / "shadPS4");
     }
-    for (const auto& dir : dirs) {
-        std::filesystem::create_directories(dir, ec);
+    for (size_t i = 0; i < dirs.size(); ++i) {
         try {
-            helper.open((dir / filename).string(), truncate);
-            return;
-        } catch (const spdlog::spdlog_ex& e) {
+            std::filesystem::create_directories(dirs[i], ec);
+            const auto path_str = (dirs[i] / filename).string();
+            helper.open(path_str, truncate);
+            return {.open = true, .used_fallback = i > 0, .opened_path = path_str};
+        } catch (const std::exception& e) {
             std::fprintf(stderr, "%s\n", e.what());
         }
     }
+    return {};
 }
 
 void Setup(std::string_view shadps4_filename) {
@@ -165,10 +174,20 @@ void Setup(std::string_view shadps4_filename) {
     // Setup file
 
     g_shad_file_sink = std::make_shared<LogFileSink>(EmulatorSettings.GetLogSizeLimit());
-    OpenLogFile(g_shad_file_sink->main_file_helper_, shadps4_filename, false);
+    const auto main_res = OpenLogFile(g_shad_file_sink->main_file_helper_, shadps4_filename, false);
+    g_shad_file_sink->main_file_open_ = main_res.open;
     g_shad_file_sink->set_pattern("%^%v%$");
 
     UpdateSinks();
+
+    if (!main_res.open) {
+        LOG_ERROR(Log,
+                  "Could not open log '{}' in LogDir or temp directory; logging to console only",
+                  shadps4_filename);
+    } else if (main_res.used_fallback) {
+        LOG_ERROR(Log, "Could not open log '{}' in LogDir; using fallback log path '{}'",
+                  shadps4_filename, main_res.opened_path);
+    }
 }
 
 void Switch(std::string_view game_filename, bool append_log) {
@@ -177,8 +196,18 @@ void Switch(std::string_view game_filename, bool append_log) {
     UpdateLogFlushLevel(EmulatorSettings.GetLogFlushLevel());
 
     g_shad_file_sink->_size_limit = EmulatorSettings.GetLogSizeLimit();
-    OpenLogFile(g_shad_file_sink->session_file_helper_, game_filename,
-                !(append_log || EmulatorSettings.IsLogAppend()));
+    g_shad_file_sink->session_file_open_ = false;
+    const auto session_res = OpenLogFile(g_shad_file_sink->session_file_helper_, game_filename,
+                                         !(append_log || EmulatorSettings.IsLogAppend()));
+    g_shad_file_sink->session_file_open_ = session_res.open;
+    if (!session_res.open) {
+        LOG_ERROR(Log,
+                  "Could not open session log '{}' in LogDir or temp directory; keeping main log",
+                  game_filename);
+    } else if (session_res.used_fallback) {
+        LOG_ERROR(Log, "Could not open session log '{}' in LogDir; using fallback log path '{}'",
+                  game_filename, session_res.opened_path);
+    }
 }
 
 void Shutdown() {
