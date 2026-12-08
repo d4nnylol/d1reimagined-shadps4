@@ -257,10 +257,16 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
                                            (data_format == AmdGpu::DataFormat::Format8 ||
                                             data_format == AmdGpu::DataFormat::Format8_8 ||
                                             data_format == AmdGpu::DataFormat::Format8_8_8_8);
+            auto num_conversion = col_buf.GetNumberConversion();
+            if (num_format == AmdGpu::NumberFormat::Srgb &&
+                ((data_format == AmdGpu::DataFormat::Format8 && profile.needs_r8_srgb_unorm) ||
+                 (data_format == AmdGpu::DataFormat::Format8_8 && profile.needs_r8g8_srgb_unorm))) {
+                num_conversion = AmdGpu::NumberConversion::SrgbToNorm;
+            }
             info.hw.fs.color_buffers[i] = Shader::PsColorBuffer{
                 .swizzle = col_buf.Swizzle().raw,
                 .num_class = u16(AmdGpu::GetNumberClass(num_format)),
-                .num_conversion = u16(col_buf.GetNumberConversion()),
+                .num_conversion = u16(num_conversion),
                 .export_format = u16(regs.color_export_format.GetFormat(i)),
                 .blend_self_scale =
                     !col_buf.info.blend_bypass && regs.blend_control[i].NeedsSelfScale(),
@@ -334,6 +340,9 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     : instance{instance_}, scheduler{scheduler_}, liverpool{liverpool_},
       desc_heap{instance, scheduler.GetWorkSemaphore(), DescriptorHeapSizes} {
     const auto& vk12_props = instance.GetVk12Properties();
+    static constexpr auto srgb_features =
+        vk::FormatFeatureFlagBits2::eTransferSrc | vk::FormatFeatureFlagBits2::eTransferDst |
+        vk::FormatFeatureFlagBits2::eSampledImage | vk::FormatFeatureFlagBits2::eColorAttachment;
     profile = Shader::Profile{
         .max_viewport_width = instance.GetMaxViewportWidth(),
         .max_viewport_height = instance.GetMaxViewportHeight(),
@@ -387,6 +396,8 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                               instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp,
         .needs_buffer_offsets = instance.StorageMinAlignment() > 4,
         .needs_unorm_fixup = instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp,
+        .needs_r8_srgb_unorm = !instance_.IsFormatSupported(vk::Format::eR8Srgb, srgb_features),
+        .needs_r8g8_srgb_unorm = !instance_.IsFormatSupported(vk::Format::eR8G8Srgb, srgb_features),
         .needs_clip_distance_emulation = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
         .supports_shader_stencil_export = instance_.IsShaderStencilExportSupported(),
         .fast_shader_math = EmulatorSettings.IsFastShaderMath(),

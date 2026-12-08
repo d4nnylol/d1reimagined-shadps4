@@ -143,7 +143,15 @@ struct StageSpecialization {
                          } else {
                              spec.is_srgb = sharp.GetNumberFmt() == AmdGpu::NumberFormat::Srgb;
                          }
-                         spec.num_conversion = sharp.GetNumberConversion();
+                         auto num_conversion = sharp.GetNumberConversion();
+                         if (sharp.GetNumberFmt() == AmdGpu::NumberFormat::Srgb &&
+                             ((sharp.GetDataFmt() == AmdGpu::DataFormat::Format8 &&
+                               profile_.needs_r8_srgb_unorm) ||
+                              (sharp.GetDataFmt() == AmdGpu::DataFormat::Format8_8 &&
+                               profile_.needs_r8g8_srgb_unorm))) {
+                             num_conversion = AmdGpu::NumberConversion::SrgbToNorm;
+                         }
+                         spec.num_conversion = num_conversion;
                          spec.num_bindings = desc.NumBindings(*info);
                      });
         ForEachSharp(binding, fmasks, info->fmasks,

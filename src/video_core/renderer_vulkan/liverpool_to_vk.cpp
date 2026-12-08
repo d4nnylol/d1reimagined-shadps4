@@ -612,10 +612,8 @@ static constexpr std::array formats{
                             vk::Format::eR8Uint),
     CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format8, AmdGpu::NumberFormat::Sint,
                             vk::Format::eR8Sint),
-    // D1: 8-bit sRGB images are stored as Unorm and the shaders convert (SrgbToNorm): NVIDIA
-    // cards cannot render to R8_SRGB, and the old fallback to R8_UNORM dropped the conversion.
     CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format8, AmdGpu::NumberFormat::Srgb,
-                            vk::Format::eR8Unorm),
+                            vk::Format::eR8Srgb),
     // 16
     CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format16, AmdGpu::NumberFormat::Unorm,
                             vk::Format::eR16Unorm),
@@ -636,9 +634,8 @@ static constexpr std::array formats{
                             vk::Format::eR8G8Uint),
     CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format8_8, AmdGpu::NumberFormat::Sint,
                             vk::Format::eR8G8Sint),
-    // D1: as Format8 Srgb (no R8G8_SRGB support at all on NVIDIA)
     CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format8_8, AmdGpu::NumberFormat::Srgb,
-                            vk::Format::eR8G8Unorm),
+                            vk::Format::eR8G8Srgb),
     // 32
     CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format32, AmdGpu::NumberFormat::Uint,
                             vk::Format::eR32Uint),
