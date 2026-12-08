@@ -105,6 +105,10 @@ public:
     void PollLightColour();
     bool SetVibration(u8 smallMotor, u8 largeMotor);
     void SetTouchpadState(int touchIndex, bool touchDown, float x, float y);
+    /// D1: the button and axis changes between BeginBatch and EndBatch reach the game as one
+    /// state (a key bound to L1 and R1 is the Super chord, not a grenade then a chord).
+    void BeginBatch();
+    void EndBatch();
 
     float gyro_buf[3] = {0.0f, 0.0f, 0.0f}, accel_buf[3] = {0.0f, 9.81f, 0.0f};
     s32 user_id = Libraries::UserService::ORBIS_USER_SERVICE_USER_ID_INVALID;
@@ -122,6 +126,9 @@ private:
     std::optional<Colour> override_colour{};
 
     State m_state;
+    int m_batch_depth{};  ///< D1: BeginBatch nesting
+    bool m_batch_dirty{}; ///< D1: a change waits for EndBatch
+    u64 m_batch_time{};   ///< D1: the last batched axis change's time
 
     std::mutex m_state_mutex;
     RingBufferQueue<State> m_states_queue;

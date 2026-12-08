@@ -100,13 +100,36 @@ int GameController::ReadStates(State* states, int states_num) {
 void GameController::Button(OrbisPadButtonDataOffset button, bool is_pressed) {
     std::lock_guard lock{m_state_mutex};
     m_state.OnButton(button, is_pressed);
+    if (m_batch_depth > 0) {
+        m_batch_dirty = true; // D1: sent by EndBatch with the pass's other changes
+        return;
+    }
     PushStateLocked();
+}
+
+void GameController::BeginBatch() {
+    std::lock_guard lock{m_state_mutex};
+    ++m_batch_depth;
+}
+
+void GameController::EndBatch() {
+    std::lock_guard lock{m_state_mutex};
+    if (m_batch_depth > 0 && --m_batch_depth == 0 && m_batch_dirty) {
+        m_batch_dirty = false;
+        PushStateLocked(m_batch_time);
+        m_batch_time = 0;
+    }
 }
 
 void GameController::Axis(Input::Axis axis, int value, bool smooth) {
     std::lock_guard lock{m_state_mutex};
     const u64 timestamp = Libraries::Kernel::sceKernelGetProcessTime();
     m_state.OnAxis(axis, value, timestamp, smooth);
+    if (m_batch_depth > 0) {
+        m_batch_dirty = true; // D1: see Button
+        m_batch_time = timestamp;
+        return;
+    }
     PushStateLocked(timestamp);
 }
 
