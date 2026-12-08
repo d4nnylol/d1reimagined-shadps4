@@ -83,12 +83,35 @@ namespace {
 constexpr u64 CursorSite = 0x985D00;
 constexpr std::array<u8, 7> CursorSpan = {0x41, 0x8B, 0x9F, 0x10, 0x02, 0x00, 0x00};
 std::atomic<int> g_probe_hits{0};
-float g_sensitivity = 1.0f;
-bool g_absolute = false; // D1 (Platinum Banner): D1_MOUSE_CURSOR_ABS
-bool g_recentre = false; // D1: D1_MOUSE_CURSOR_RECENTRE
-float g_space_w = 0.0f;
-float g_space_h = 0.0f;
+[[maybe_unused]] float g_sensitivity = 1.0f;
+[[maybe_unused]] bool g_absolute = false;  // D1 (Platinum Banner): D1_MOUSE_CURSOR_ABS
+[[maybe_unused]] bool g_recentre = false;  // D1: D1_MOUSE_CURSOR_RECENTRE
+[[maybe_unused]] bool g_aim_latch = false; // D1: D1_MOUSE_AIM_LATCH
+[[maybe_unused]] float g_space_w = 0.0f;
+[[maybe_unused]] float g_space_h = 0.0f;
+[[maybe_unused]] bool g_raw = true;
+[[maybe_unused]] bool g_menu_esc = false;
+[[maybe_unused]] float g_look_sensitivity = 1.0f;
+[[maybe_unused]] float g_ads_sensitivity = 1.0f;
+[[maybe_unused]] bool g_invert_y = false;
 
+bool EnvOn(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && *v != '\0' && *v != '0';
+}
+
+void PS4_SYSV_ABI ProbeCursor(D1DetourRegisters* regs, u64 site) {
+    const int n = g_probe_hits.fetch_add(1);
+    if (n >= 3) {
+        return;
+    }
+    float xy[2]{};
+    std::memcpy(xy, reinterpret_cast<const void*>(regs->r15 + 0x350), sizeof(xy));
+    LOG_INFO(Input, "D1 mouse probe: cursor site {:#x} hit {}: UI root {:#x}, cursor ({}, {})",
+             site, n + 1, regs->r15, xy[0], xy[1]);
+}
+
+#ifdef _WIN32
 constexpr u64 LookSite = 0x91C7DC;
 constexpr std::array<u8, 7> LookSpan = {0x48, 0x89, 0x9D, 0xE0, 0xFC, 0xFF, 0xFF};
 constexpr u64 PlayerZeroInputRecord = 0x273EFE0; // per-player array 0x273ED40 + 0x2A0
@@ -97,11 +120,6 @@ constexpr u64 LookYawRate = 0x2CC;
 constexpr u64 LookPitchRate = 0x2D4;
 constexpr float MaxCountsPerFrame = 400.0f; // the re-centring route only
 std::atomic<u64> g_cursor_tick{0};
-bool g_raw = true;
-bool g_menu_esc = false;
-float g_look_sensitivity = 1.0f;
-float g_ads_sensitivity = 1.0f;
-bool g_invert_y = false;
 MotionAccumulator g_motion;
 std::atomic<int> g_relative{-1}; // the relative mode last asked for: -1 never, 0 off, 1 on
 
@@ -151,24 +169,6 @@ constexpr std::array<const char*, 104> EngineKeyNames = {
     "Num9", "Num-",  "Num+",   "NumEnter", "Num."};
 // The host keys that press each engine key: itself, unless D1_KBM_MAP moves it.
 std::array<std::vector<u16>, 104> g_key_sources;
-
-bool EnvOn(const char* name) {
-    const char* v = std::getenv(name);
-    return v != nullptr && *v != '\0' && *v != '0';
-}
-
-void PS4_SYSV_ABI ProbeCursor(D1DetourRegisters* regs, u64 site) {
-    const int n = g_probe_hits.fetch_add(1);
-    if (n >= 3) {
-        return;
-    }
-    float xy[2]{};
-    std::memcpy(xy, reinterpret_cast<const void*>(regs->r15 + 0x350), sizeof(xy));
-    LOG_INFO(Input, "D1 mouse probe: cursor site {:#x} hit {}: UI root {:#x}, cursor ({}, {})",
-             site, n + 1, regs->r15, xy[0], xy[1]);
-}
-
-#ifdef _WIN32
 bool GameHasFocus() {
     DWORD pid = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &pid);
@@ -484,8 +484,10 @@ void PS4_SYSV_ABI MergeButtons(D1DetourRegisters*, u64) {
         float value;
         std::memcpy(&held, action, 2);
         std::memcpy(&value, action + 8, 4);
-        const bool echo =
-            wrote[i] && std::memcmp(action, written[i].data(), written[i].size()) == 0;
+        // D1_MOUSE_AIM_LATCH=1 (off by default): avoid treating unsaturated echoes from our own
+        // previous frame write as held pad input; stop checking once frames saturates at 255 (~4s).
+        const bool echo = g_aim_latch && wrote[i] && action[2] < 255 &&
+                          std::memcmp(action, written[i].data(), written[i].size()) == 0;
         if (echo) {
             held = 0;
             value = 0.0f;
@@ -620,6 +622,7 @@ void Install() {
     g_invert_y = EnvOn("D1_MOUSE_INVERT_Y");
     g_absolute = EnvOn("D1_MOUSE_CURSOR_ABS");
     g_recentre = EnvOn("D1_MOUSE_CURSOR_RECENTRE");
+    g_aim_latch = EnvOn("D1_MOUSE_AIM_LATCH");
     if (const char* space = std::getenv("D1_MOUSE_CURSOR_SPACE"); space != nullptr) {
         float w = 0.0f, h = 0.0f;
         if (std::sscanf(space, "%fx%f", &w, &h) == 2 && w > 0.0f && h > 0.0f) {
