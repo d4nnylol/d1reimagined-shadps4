@@ -12,9 +12,10 @@ namespace VideoCore {
 Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sampler,
                  const AmdGpu::BorderColorBuffer border_color_base, const bool is_depth) {
     using namespace Vulkan;
-    // D1_ANISOTROPY=N (2-16; after eFMann's shadPS4-Bloodborne-DLSS-FSR): mipmapped textures read
-    // with linear filtering get N-times anisotropic filtering (sharper surfaces at an angle).
-    // Depth reads (shadow maps), point-sampled data and textures without mips keep the game's.
+    // D1_ANISOTROPY=N (2-16; after eFMann's shadPS4-Bloodborne-DLSS-FSR): linear mip-capable
+    // samplers (max_lod > 0) get N-times anisotropic filtering (which also affects single-mip
+    // textures bound to a sampler with max_lod > 0). Depth reads (shadow maps), point-sampled data
+    // and samplers with mip_filter == None or max_lod <= 0 keep the game's setting.
     static const int forced_samples = [] {
         const char* v = std::getenv("D1_ANISOTROPY");
         return v ? std::clamp(std::atoi(v), 0, 16) : 0;
