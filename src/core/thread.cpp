@@ -48,7 +48,8 @@ void NativeThread::Exit() {
     tid = 0;
 
 #ifdef _WIN64
-    // D1: the handle is kept, for HasExited().
+    // D1: Exit() runs on a copy of NativeThread, so clear-on-exit does not affect thread_list;
+    // HasExited() queries this kept native_handle.
     ExitThread(0);
 #else
     // Disable and free the signal stack.
