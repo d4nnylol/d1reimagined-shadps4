@@ -18,14 +18,14 @@ static constexpr unsigned long long UNLIMITED_SIZE = 0;
  */
 class LogFileSink final : public spdlog::sinks::base_sink<std::mutex> {
 public:
-    explicit LogFileSink(const spdlog::filename_t& main_filename, bool truncate = false,
-                         unsigned long long size_limit = UNLIMITED_SIZE)
-        : _size_limit{size_limit} {
-        main_file_helper_.open(main_filename, truncate);
-    }
+    // D1: the caller opens main_file_helper_, so a file that can't be opened doesn't throw here.
+    explicit LogFileSink(unsigned long long size_limit = UNLIMITED_SIZE)
+        : _size_limit{size_limit} {}
 
     spdlog::details::file_helper main_file_helper_;
     spdlog::details::file_helper session_file_helper_;
+    bool main_file_open_ = false;
+    bool session_file_open_ = false;
 
     unsigned long long _size_limit;
 
@@ -34,9 +34,11 @@ protected:
         spdlog::memory_buf_t formatted;
         this->formatter_->format(msg, formatted);
 
-        if (session_file_helper_.filename().empty()) {
+        if (!session_file_open_) {
             // always log in the main file, it shouldnt be too big
-            main_file_helper_.write(formatted);
+            if (main_file_open_) {
+                main_file_helper_.write(formatted);
+            }
         } else if (_current_size < _size_limit || msg.log_level == spdlog::level::critical) {
             session_file_helper_.write(formatted);
             _current_size += formatted.size();
@@ -44,8 +46,12 @@ protected:
     }
 
     void flush_() override {
-        main_file_helper_.flush();
-        session_file_helper_.flush();
+        if (main_file_open_) {
+            main_file_helper_.flush();
+        }
+        if (session_file_open_) {
+            session_file_helper_.flush();
+        }
     }
 
     unsigned long long _current_size = 0;
