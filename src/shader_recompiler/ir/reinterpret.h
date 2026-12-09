@@ -34,6 +34,15 @@ inline F32 ApplyGammaToLinear(IREmitter& ir, const F32& c) {
     return IR::F32{ir.Select(ir.FPGreaterThan(c, ir.Imm32(0.04045f)), a, b)};
 }
 
+/// D1: converts a linear value to gamma corrected (sRGB) space, clamped to 0..1 as a store would.
+inline F32 ApplyLinearToGamma(IREmitter& ir, const F32& value) {
+    const F32 c = ir.FPClamp(value, ir.Imm32(0.f), ir.Imm32(1.f));
+    const F32 a =
+        ir.FPSub(ir.FPMul(ir.FPPow(c, ir.Imm32(1.0f / 2.4f)), ir.Imm32(1.055f)), ir.Imm32(0.055f));
+    const F32 b = ir.FPMul(c, ir.Imm32(12.92f));
+    return IR::F32{ir.Select(ir.FPGreaterThan(c, ir.Imm32(0.0031308f)), a, b)};
+}
+
 inline Value ApplyForceDegamma(IREmitter& ir, const Value& value) {
     auto x = F32{ir.CompositeExtract(value, 0)};
     auto y = F32{ir.CompositeExtract(value, 1)};
@@ -141,6 +150,9 @@ inline F32 ApplyWriteNumberConversion(IREmitter& ir, const F32& value,
         const IR::U32 raw = ir.ConvertFToS(32, ir.FPDiv(left, ir.Imm32(2.f)));
         return ir.BitCast<F32>(raw);
     }
+    case AmdGpu::NumberConversion::SrgbToNorm:
+        // D1: an sRGB image stored as Unorm: the store encodes (an sRGB format would)
+        return ApplyLinearToGamma(ir, value);
     case AmdGpu::NumberConversion::Uint32ToUnorm: {
         const auto clamped = ir.FPClamp(value, ir.Imm32(0.f), ir.Imm32(1.f));
         const auto unnormalized =
