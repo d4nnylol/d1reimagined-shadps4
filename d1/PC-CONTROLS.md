@@ -58,6 +58,13 @@ unedited copy of an earlier built-in layout is replaced with the current one at 
 is left alone, so add the numpad lines above to it by hand if you want them. The syntax is upstream
 shadPS4's (`documents/` and the emulator's Help).
 
+In game, F10 > Controls lists each action's keys (keyboard and mouse wheel) from the active input
+file. Click a key and press the new one (Esc cancels), click + to add one, right-click a key to
+remove it; a key already on another action moves. Each change is written to the file and the
+bindings reload at once. The page rewrites the single-key lines of its actions as one block and
+leaves every other line (controller, deadzones, chords) as written. "Restore default keys" writes
+the built-in layout back.
+
 Leave the mouse buttons and Esc out of that file: the D1 mouse layer handles them, so that they
 confirm and go back in menus and fire and aim in play. The emulator's own hotkeys are in
 `user/input_config/global.ini` (F2-F12, Delete, keypad +/-), and the layout leaves them free. F4
