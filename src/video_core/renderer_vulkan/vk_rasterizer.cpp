@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -377,6 +379,21 @@ static std::pair<u32, u32> GetDrawOffsets(const AmdGpu::Regs& regs, const Shader
     return {vertex_offset, instance_offset};
 }
 
+static vk::ClearValue AdjustFallbackSrgbClear(vk::ClearValue value, vk::Format guest_fmt,
+                                              vk::Format host_fmt) {
+    const auto encode = [](float c) {
+        c = std::clamp(c, 0.0f, 1.0f);
+        return c <= 0.0031308f ? 12.92f * c : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
+    };
+    if (guest_fmt == vk::Format::eR8Srgb && host_fmt == vk::Format::eR8Unorm) {
+        value.color.float32[0] = encode(value.color.float32[0]);
+    } else if (guest_fmt == vk::Format::eR8G8Srgb && host_fmt == vk::Format::eR8G8Unorm) {
+        value.color.float32[0] = encode(value.color.float32[0]);
+        value.color.float32[1] = encode(value.color.float32[1]);
+    }
+    return value;
+}
+
 void Rasterizer::EliminateFastClear() {
     auto& col_buf = liverpool->regs.color_buffers[0];
     if (!col_buf || !col_buf.info.fast_clear) {
@@ -392,7 +409,9 @@ void Rasterizer::EliminateFastClear() {
         texture_cache.TouchMeta(col_buf.CmaskAddress(), slice, false);
     }
     auto& image = texture_cache.GetImage(image_id);
-    const auto clear_value = LiverpoolToVK::ColorBufferClearValue(col_buf);
+    const auto clear_value =
+        AdjustFallbackSrgbClear(LiverpoolToVK::ColorBufferClearValue(col_buf),
+                                image.info.pixel_format, image.backing->image.image_ci.format);
 
     ScopeMarkerBegin(fmt::format("EliminateFastClear:MRT={:#x}:M={:#x}", col_buf.Address(),
                                  col_buf.CmaskAddress()));
@@ -1641,7 +1660,10 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         state.num_layers = std::min<u32>(state.num_layers, image_view.info.range.extent.layers);
 
         const auto clear_value =
-            is_clear ? LiverpoolToVK::ColorBufferClearValue(col_buf) : vk::ClearValue{};
+            is_clear ? AdjustFallbackSrgbClear(LiverpoolToVK::ColorBufferClearValue(col_buf),
+                                               image->info.pixel_format,
+                                               image->backing->image.image_ci.format)
+                     : vk::ClearValue{};
         auto& attachment = state.color_attachments[cb];
         attachment.image_view = *image_view.image_view;
         attachment.image_layout = image->backing->state.layout;
