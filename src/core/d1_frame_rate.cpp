@@ -35,6 +35,7 @@
 #include "common/memory_patcher.h"
 #include "core/cpu_patches.h"
 #include "core/d1_frame_rate.h"
+#include "core/d1_frame_time.h"
 #include "core/d1_jump_timing.h"
 #include "core/d1_native_video.h"
 #include "core/d1_video.h"
@@ -54,6 +55,7 @@ constexpr u32 UncappedStart = 60;
 
 std::atomic<int> g_setting{-1}; // -1: off
 std::atomic<u64> g_flips{0};
+std::atomic<u32> g_applied{0}; // the rate last written to the game, 0 before the first
 
 template <typename T>
 T Read(uintptr_t addr) {
@@ -103,6 +105,7 @@ void Apply(uintptr_t table, uintptr_t clock, u32 rate) {
     Write<u64>(table + 0x38, rate);
     Write<u64>(table + 0x40, static_cast<u64>(1000000.0 / rate + 0.5));
     Write<float>(clock + 0x08, 1.0f / static_cast<float>(rate));
+    g_applied.store(rate, std::memory_order_relaxed);
 }
 
 void Hold() {
@@ -738,7 +741,11 @@ void Install() {
     InstallWideViews();
     if (g_setting.load() < 0) {
         const char* s = std::getenv("D1_FPS");
-        if (s != nullptr && *s != '\0') {
+        if (s != nullptr && *s != '\0' && D1FrameTime::Enabled()) {
+            // D1_INTERP keeps the simulation at the patch's fixed rate; a live rate breaks
+            // animations (they keep the tick length they started with).
+            LOG_WARNING(Lib_VideoOut, "D1_FPS={} ignored: D1_INTERP keeps the fixed rate", s);
+        } else if (s != nullptr && *s != '\0') {
             SetRate(std::atoi(s));
         }
     }
@@ -756,9 +763,24 @@ void Install() {
 }
 
 void SetRate(int fps) {
+    // D1: with D1_INTERP the simulation stays at the patch's fixed rate and only rendering goes
+    // faster, so a Frame Rate choice (F10 or Settings -> Display) is kept but not applied: a live
+    // rate breaks animations. Resolution choices are unaffected.
+    if (D1FrameTime::Enabled()) {
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true)) {
+            LOG_INFO(Lib_VideoOut, "D1 frame rate {} not applied: D1_INTERP keeps the fixed rate",
+                     fps);
+        }
+        return;
+    }
     if (fps == 0 || (fps >= 10 && fps <= 1000)) {
         g_setting.store(fps);
     }
+}
+
+u32 AppliedRate() {
+    return g_applied.load(std::memory_order_relaxed);
 }
 
 void NoteFlip() {
@@ -766,6 +788,12 @@ void NoteFlip() {
 }
 
 u32 VblankOverride() {
+    // D1_FLIP_IMMEDIATE presents flips without waiting for a vblank, so the vblank keeps the
+    // configured rate (the game times its loading and menu animations by it).
+    if (const char* immediate = std::getenv("D1_FLIP_IMMEDIATE");
+        (immediate != nullptr && std::strcmp(immediate, "1") == 0) || D1FrameTime::Enabled()) {
+        return 0;
+    }
     // The presenter starts before patches are installed. D1 Video needs headroom for every live
     // choice; its game cadence still limits presentation. D1_VIDEO=0 retains the env-only mode.
     const char* video = std::getenv("D1_VIDEO");
