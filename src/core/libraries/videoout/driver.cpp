@@ -1,10 +1,15 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/thread.h"
 #include "core/d1_frame_rate.h"
+#include "core/d1_frame_time.h"
 #include "core/d1_qol.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
@@ -346,11 +351,22 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                               ? Core::D1FrameRate::VblankOverride()
                               : EmulatorSettings.GetVblankFrequency();
     const std::chrono::nanoseconds vblank_period(1000000000 / vblank_hz);
+    // D1: D1_FLIP_IMMEDIATE=1 presents each submitted flip as it arrives (polled every 1 ms) while
+    // the vblank counter and events keep the configured rate. Destiny 56578 times its loading and
+    // menu animations by vblanks, so a fast vblank ran them fast; flips on the vblank capped the
+    // frame rate at the vblank rate.
+    const char* immediate_env = std::getenv("D1_FLIP_IMMEDIATE");
+    const bool flip_immediate = immediate_env != nullptr && std::strcmp(immediate_env, "1") == 0;
+    const bool immediate_at_boot = flip_immediate || Core::D1FrameTime::Enabled();
+    const std::chrono::nanoseconds loop_period =
+        immediate_at_boot ? std::chrono::nanoseconds(1000000) : vblank_period;
+    auto next_vblank = std::chrono::steady_clock::now() + vblank_period;
+    bool flipped_since_vblank = false;
 
     Common::SetCurrentThreadName("shadPS4:PresentThread");
-    Common::SetCurrentThreadRealtime(vblank_period);
+    Common::SetCurrentThreadRealtime(loop_period);
 
-    Common::AccurateTimer timer{vblank_period};
+    Common::AccurateTimer timer{loop_period};
 
     const auto receive_request = [this] -> Request {
         std::scoped_lock lk{mutex};
@@ -371,9 +387,41 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             continue;
         }
 
-        // Check if it's time to take a request.
         auto& vblank_status = main_port.vblank_status;
-        if (vblank_status.count % (main_port.flip_rate + 1) == 0) {
+        const bool interp_active = Core::D1FrameTime::ImmediateActive();
+        const bool immediate = flip_immediate || interp_active;
+        if (immediate) {
+            // D1: every pending flip goes out now; the vblank below only at its own rate.
+            if (const auto request = receive_request()) {
+                Flip(request);
+                FRAME_END;
+                flipped_since_vblank = true;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now < next_vblank) {
+                timer.End();
+                continue;
+            }
+            if (!flipped_since_vblank) {
+                if (!main_port.is_open) {
+                    DrawBlankFrame();
+                } else if (ImGui::Core::MustKeepDrawing()) {
+                    DrawLastFrame();
+                }
+            }
+            flipped_since_vblank = false;
+            // Under D1_INTERP, simulation stays at 60 Hz so vblank keeps configured vblank_period.
+            // Under standalone D1_FLIP_IMMEDIATE + D1_FPS, vblank follows AppliedRate() so
+            // vblank-stepped weapons/animations match the held tick rate.
+            const u32 applied = interp_active ? 0 : Core::D1FrameRate::AppliedRate();
+            const auto period =
+                applied != 0 ? std::chrono::nanoseconds(1000000000 / applied) : vblank_period;
+            next_vblank += period;
+            if (next_vblank < now) {
+                next_vblank = now + period;
+            }
+        } else if (vblank_status.count % (main_port.flip_rate + 1) == 0) {
+            // Check if it's time to take a request.
             const auto request = receive_request();
             if (!request) {
                 if (timer.GetTotalWait().count() < 0) { // Dont draw too fast
