@@ -17,10 +17,13 @@
 #include "common/memory_patcher.h"
 #include "common/path_util.h"
 #include "common/signal_context.h"
+#include "common/singleton.h"
 #include "core/cpu_patches.h" // Windows static guest red-zone protection
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/threads/exception.h"
 #include "core/libraries/kernel/threads/pthread.h"
+#include "core/libraries/kernel/threads/thread_state.h"
+#include "core/linker.h"
 #include "core/signals.h"
 #include "emulator.h"
 
@@ -168,7 +171,7 @@ static bool ReadGuestBytes(u64 address, u8* out, size_t size) {
 }
 
 static void DumpGuestMemory(const std::string& label, u64 address, size_t size) {
-    u8 bytes[0x40];
+    u8 bytes[0x80];
     if (size > sizeof(bytes) || !ReadGuestBytes(address, bytes, size)) {
         LOG_WARNING(Debug, "D1 guest fault dump: {} @{:#x}: unreadable", label, address);
         return;
@@ -185,7 +188,7 @@ static void DumpGuestMemory(const std::string& label, u64 address, size_t size) 
 // +0x18000; both read from that build's disassembly of 0x4cd6a0), rsi = the faulting entry, r13 =
 // the flush's index array. Meaningful only at that rip; other faults dump whatever these registers
 // point at.
-static void DumpGuestFaultMemory(const Libraries::Kernel::Mcontext& mc) {
+static void DumpGuestFaultMemoryOldSite(const Libraries::Kernel::Mcontext& mc) {
     const u64 block = mc.mc_rdx + mc.mc_rcx;
     DumpGuestMemory("block n-1", block - 0x40, 0x40);
     DumpGuestMemory("block n", block, 0x40);
@@ -195,12 +198,204 @@ static void DumpGuestFaultMemory(const Libraries::Kernel::Mcontext& mc) {
         LOG_WARNING(Debug, "D1 guest fault dump: pending @{:#x}: unreadable", mc.mc_r15 + 0x18000);
     } else {
         LOG_WARNING(Debug, "D1 guest fault dump: pending @{:#x}: {}", mc.mc_r15 + 0x18000, pending);
-        for (u32 i = 0; i < pending && i < 16; i++) {
-            DumpGuestMemory(fmt::format("entry {}", i), mc.mc_r15 + u64{i} * 0x600, 0x40);
+        std::string foreign;
+        for (u32 i = 0; i < pending && i < 64; i++) {
+            const u64 slot = mc.mc_r15 + u64{i} * 0x600;
+            DumpGuestMemory(fmt::format("slot {}", i), slot, 0x20);
+            u8 head[0x20];
+            if (!ReadGuestBytes(slot, head, sizeof(head)) || head[4] == 1) {
+                continue;
+            }
+            foreign += fmt::format("{}{}", foreign.empty() ? "" : ",", i);
+            DumpGuestMemory(fmt::format("slot {} full", i), slot, 0x80);
+            u64 q0 = 0;
+            u64 q10 = 0;
+            std::memcpy(&q0, head, sizeof(q0));
+            std::memcpy(&q10, head + 0x10, sizeof(q10));
+            DumpGuestMemory(fmt::format("slot {} -> q0", i), q0, 0x80);
+            DumpGuestMemory(fmt::format("slot {} -> q10", i), q10, 0x80);
         }
+        LOG_WARNING(Debug, "D1 guest fault dump: pending {}, foreign slots [{}]", pending, foreign);
     }
     DumpGuestMemory("rsi", mc.mc_rsi, 0x40);
     DumpGuestMemory("r13", mc.mc_r13, 0x40);
+}
+
+static u64 GuestEbootBase() {
+    auto* linker = Common::Singleton<Core::Linker>::Instance();
+    const Core::Module* eboot = linker ? linker->GetModule(0) : nullptr;
+    return eboot ? eboot->GetBaseAddress() : 0;
+}
+
+static std::string GuestAddressLabel(u64 address, u64 base) {
+    const auto* eboot = Common::Singleton<Core::Linker>::Instance()->GetModule(0);
+    if (base != 0 && eboot != nullptr && address >= base &&
+        address < base + eboot->aligned_base_size) {
+        return fmt::format("eboot+{:#x}", address - base);
+    }
+    return fmt::format("{:#x}", address);
+}
+
+// Walks the rbp chain of the faulting thread: [rbp+8] = return address, [rbp] = next rbp. Stops on
+// unreadable memory, a non-increasing rbp, or (when the initial rbp lies inside the host thread's
+// stack) an rbp outside it.
+static void DumpGuestRbpChain(const Libraries::Kernel::Mcontext& mc, u64 base) {
+    const auto* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    const u64 stack_lo = reinterpret_cast<u64>(tib->StackLimit);
+    const u64 stack_hi = reinterpret_cast<u64>(tib->StackBase);
+    const bool bounded = mc.mc_rbp >= stack_lo && mc.mc_rbp < stack_hi;
+    u64 rbp = mc.mc_rbp;
+    for (int frame = 0; frame < 12; frame++) {
+        if (bounded && (rbp < stack_lo || rbp + 16 > stack_hi)) {
+            LOG_WARNING(Debug, "D1 guest fault dump: frame {} stop: rbp={:#x} outside stack", frame,
+                        rbp);
+            return;
+        }
+        u64 pair[2]{};
+        if (!ReadGuestBytes(rbp, reinterpret_cast<u8*>(pair), sizeof(pair))) {
+            LOG_WARNING(Debug, "D1 guest fault dump: frame {} stop: rbp={:#x} unreadable", frame,
+                        rbp);
+            return;
+        }
+        LOG_WARNING(Debug, "D1 guest fault dump: frame {} ret={} rbp={:#x}", frame,
+                    GuestAddressLabel(pair[1], base), rbp);
+        if (pair[0] <= rbp) {
+            return;
+        }
+        rbp = pair[0];
+    }
+}
+
+// Site-aware fault dump, keyed on the eboot-relative rip (build 56578).
+static void DumpGuestFaultMemory(const Libraries::Kernel::Mcontext& mc) {
+    const u64 base = GuestEbootBase();
+    const u64 rel = base != 0 ? mc.mc_rip - base : ~0ull;
+    if (rel == 0x4cd7ea) {
+        DumpGuestFaultMemoryOldSite(mc);
+    } else if (rel == 0x20f30c) {
+        // physics:linearcast job at 0x20f2d0: rdi = job arg, rbx = [rdi] = the input block.
+        DumpGuestMemory("job arg", mc.mc_rdi, 0x40);
+        DumpGuestMemory("input block", mc.mc_rbx, 0x80);
+        DumpGuestMemory("input block-0x80", mc.mc_rbx - 0x80, 0x80);
+        DumpGuestMemory("input block+0x80", mc.mc_rbx + 0x80, 0x80);
+        u64 extra = 0;
+        if (ReadGuestBytes(mc.mc_rdi + 0x40, reinterpret_cast<u8*>(&extra), sizeof(extra))) {
+            LOG_WARNING(Debug, "D1 guest fault dump: job arg+0x40 @{:#x}: {:#x}", mc.mc_rdi + 0x40,
+                        extra);
+        } else {
+            LOG_WARNING(Debug, "D1 guest fault dump: job arg+0x40 @{:#x}: unreadable",
+                        mc.mc_rdi + 0x40);
+        }
+    } else {
+        DumpGuestMemory("rdi", mc.mc_rdi, 0x40);
+        DumpGuestMemory("rsi", mc.mc_rsi, 0x40);
+        DumpGuestMemory("rbx", mc.mc_rbx, 0x40);
+        DumpGuestMemory("rdx", mc.mc_rdx, 0x40);
+    }
+    DumpGuestRbpChain(mc, base);
+}
+
+// Producer of the deferred-command queue in build 56578 (eboot-relative): 0x4d12b0 up to the
+// function after it.
+static constexpr u64 ProducerBegin = 0x4d12b0;
+static constexpr u64 ProducerEnd = 0x4d15d0;
+
+struct FaultThreadSnapshot {
+    char name[32];
+    u64 rip, rsp, rdi, r12;
+};
+
+// Where every other guest thread is, taken once per process at the first fault. Handles are
+// duplicated under the thread-list locks (try_lock, never blocking), then each thread is suspended
+// just long enough to read its context; nothing allocates or logs while a thread is suspended.
+static void LogOtherGuestThreads() {
+    using namespace Libraries::Kernel;
+    constexpr size_t MaxThreads = 64;
+    struct Target {
+        HANDLE handle;
+        char name[32];
+    };
+    static Target targets[MaxThreads];
+    static FaultThreadSnapshot snaps[MaxThreads];
+    size_t count = 0;
+    auto* state = Common::Singleton<ThreadState>::Instance();
+    {
+        std::unique_lock list_lock{state->thread_list_lock, std::try_to_lock};
+        std::unique_lock host_lock{state->host_ctx_lock, std::try_to_lock};
+        if (!list_lock.owns_lock() || !host_lock.owns_lock()) {
+            LOG_WARNING(Debug, "D1 guest fault thread: thread list busy, skipped");
+            return;
+        }
+        const DWORD self = GetCurrentThreadId();
+        for (Pthread* thread : state->threads) {
+            if (count >= MaxThreads) {
+                break;
+            }
+            auto it = state->host_contexts.find(thread);
+            if (it == state->host_contexts.end() || !it->second->native_thr) {
+                continue;
+            }
+            auto* native = it->second->native_thr.get();
+            HANDLE src = reinterpret_cast<HANDLE>(native->GetHandle());
+            if (src == nullptr || GetThreadId(src) == self) {
+                continue;
+            }
+            HANDLE dup = nullptr;
+            if (!DuplicateHandle(GetCurrentProcess(), src, GetCurrentProcess(), &dup,
+                                 THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
+                                     THREAD_QUERY_LIMITED_INFORMATION,
+                                 FALSE, 0)) {
+                continue;
+            }
+            targets[count].handle = dup;
+            std::strncpy(targets[count].name, it->second->name.c_str(),
+                         sizeof(targets[count].name) - 1);
+            targets[count].name[sizeof(targets[count].name) - 1] = '\0';
+            count++;
+        }
+    }
+    size_t got = 0;
+    for (size_t i = 0; i < count; i++) {
+        FaultThreadSnapshot& snap = snaps[i];
+        snap = {};
+        std::memcpy(snap.name, targets[i].name, sizeof(snap.name));
+        if (SuspendThread(targets[i].handle) == static_cast<DWORD>(-1)) {
+            snap.rip = ~0ull;
+            continue;
+        }
+        CONTEXT win_ctx{};
+        win_ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        if (GetThreadContext(targets[i].handle, &win_ctx)) {
+            snap.rip = win_ctx.Rip;
+            snap.rsp = win_ctx.Rsp;
+            snap.rdi = win_ctx.Rdi;
+            snap.r12 = win_ctx.R12;
+            got++;
+        } else {
+            snap.rip = ~0ull;
+        }
+        ResumeThread(targets[i].handle);
+    }
+    for (size_t i = 0; i < count; i++) {
+        CloseHandle(targets[i].handle);
+    }
+    auto* linker = Common::Singleton<Core::Linker>::Instance();
+    const Core::Module* eboot = linker ? linker->GetModule(0) : nullptr;
+    const u64 base = eboot ? eboot->GetBaseAddress() : 0;
+    LOG_WARNING(Debug, "D1 guest fault thread: {} of {} threads read, eboot base={:#x}", got, count,
+                base);
+    for (size_t i = 0; i < count; i++) {
+        const FaultThreadSnapshot& snap = snaps[i];
+        if (snap.rip == ~0ull) {
+            LOG_WARNING(Debug, "D1 guest fault thread: {} unreadable", snap.name);
+            continue;
+        }
+        const bool in_producer =
+            base != 0 && snap.rip >= base + ProducerBegin && snap.rip < base + ProducerEnd;
+        LOG_WARNING(Debug, "D1 guest fault thread: {} rip={:#x} rsp={:#x} rdi={:#x} r12={:#x}{}",
+                    snap.name, snap.rip, snap.rsp, snap.rdi, snap.r12,
+                    in_producer ? " in producer 0x4d12b0..0x4d15d0" : "");
+    }
 }
 
 static void LogGuestFault(const EXCEPTION_RECORD& record, const Libraries::Kernel::Ucontext& ctx) {
@@ -229,6 +424,22 @@ static void LogGuestFault(const EXCEPTION_RECORD& record, const Libraries::Kerne
                 mc.mc_rsi, mc.mc_rdi, mc.mc_rbp, mc.mc_rsp, mc.mc_r12, mc.mc_r13, mc.mc_r15);
     if (D1GuestFaultDump()) {
         DumpGuestFaultMemory(mc);
+        static bool threads_done = false; // under the mutex held above
+        if (!threads_done) {
+            threads_done = true;
+            LogOtherGuestThreads();
+            Sleep(50);
+            DumpGuestMemory("rsi after 50ms", mc.mc_rsi, 0x40);
+            u32 pending = 0;
+            if (ReadGuestBytes(mc.mc_r15 + 0x18000, reinterpret_cast<u8*>(&pending),
+                               sizeof(pending))) {
+                LOG_WARNING(Debug, "D1 guest fault dump: pending after 50ms @{:#x}: {}",
+                            mc.mc_r15 + 0x18000, pending);
+            } else {
+                LOG_WARNING(Debug, "D1 guest fault dump: pending after 50ms @{:#x}: unreadable",
+                            mc.mc_r15 + 0x18000);
+            }
+        }
     }
 }
 
