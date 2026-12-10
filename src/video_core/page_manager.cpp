@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
 #include <utility>
 #include "common/adaptive_mutex.h"
 #include "common/assert.h"
@@ -36,6 +37,17 @@
 #endif
 
 namespace VideoCore {
+
+// D1_EXACT_PROTECT=1 (after eFMann's shadPS4-Bloodborne-DLSS-FSR): one protection call covered
+// the whole stretch between changed pages, so pages already protected in between were protected
+// again, and Windows' cost is per page (Bloodborne: 440,000 -> 97,000 pages a second).
+static bool D1ExactProtect() {
+    static const bool on = [] {
+        const char* v = std::getenv("D1_EXACT_PROTECT");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
 
 struct PageManager::Impl {
     struct PageState {
@@ -129,6 +141,8 @@ struct PageManager::Impl {
         u64 range_begin = page_start;
         u64 range_pages = 0;
         u64 potential_pages = 0;
+        // D1_EXACT_PROTECT: only runs of pages whose protection changes (see D1ExactProtect).
+        const bool d1_exact = D1ExactProtect();
 
         const auto release_pending = [&] {
             if (range_pages > 0) {
@@ -167,6 +181,9 @@ struct PageManager::Impl {
                 // If the protection changed add pending (un)protect action
                 release_pending();
                 perms = new_perms;
+            } else if (d1_exact && new_perms == old_perms) {
+                // already right: not part of the next protection call
+                release_pending();
             } else if (range_pages != 0) {
                 ++potential_pages;
             }
@@ -204,6 +221,8 @@ struct PageManager::Impl {
         u64 range_begin = base_page + page_start;
         u64 range_pages = 0;
         u64 potential_pages = 0;
+        // D1_EXACT_PROTECT: only runs of pages whose protection changes (see D1ExactProtect).
+        const bool d1_exact = D1ExactProtect();
 
         const auto release_pending = [&] {
             if (range_pages > 0) {
@@ -235,6 +254,9 @@ struct PageManager::Impl {
                 // If the protection changed add pending (un)protect action
                 release_pending();
                 perms = new_perms;
+            } else if (d1_exact && new_perms == old_perms) {
+                // already right: not part of the next protection call
+                release_pending();
             } else if (range_pages != 0) {
                 // If the protection did not change, extend the potential range
                 ++potential_pages;
