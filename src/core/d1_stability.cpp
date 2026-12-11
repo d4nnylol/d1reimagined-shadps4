@@ -48,6 +48,33 @@
 //                            bytes at the pointer are not readable, it is replaced by a zeroed
 //                            sink, so the flag is not 1 and the code takes its own "no node" path.
 //                            Set 0 to keep the crash.
+//   D1_HANDLE_UNHOOK_GUARD=0 default on for 56578: FUN_007d6a20 (a handle -> object lookup, then it
+//                            unhooks each id of the object's relative array at +0x2c0, count at
+//                            +0x2b8, from the hash table at [0x26df170]) loads each id at 0x7D6AA6
+//                            (`mov r11d,[rax+r10*8+0x14]`, rax = [r9]+r9, r10 = the index). After
+//                            a world change the object can be stale: its count is readable but the
+//                            array offset points at unmapped memory (seen twice in orbit). When the
+//                            4 bytes are unreadable, the load reads the id 0xFFFFFFFF instead (the
+//                            invalid-handle value, which the function itself rejects on entry and
+//                            so it should not be a key in the table: the unhook then finds and
+//                            writes nothing; reasoned, not proven), and r8 (the count, used only
+//                            by the loop test) is set to
+//                            r10+1 so the loop ends after that pass. Callee-saved registers and
+//                            the stack are untouched; the function returns by its own epilogue.
+//                            Set 0 to keep the crash.
+//   D1_CAST_OUT_GUARD=0      default on for 56578: the physics cast job (0x20F2D0) ends with
+//                            `mov rax,[rbx+8]; test rax,rax; je skip; mov ecx,[rbp-0x24];
+//                            mov [rax],ecx` (0x20F34F..0x20F35B). rbx is the context built by
+//                            0x4D3BC0 (the job's argument block holds it at +0). That is the only
+//                            builder, called once, from the enqueue 0x4D12B0: context =
+//                            element+0x70, result struct = element+0x1C0, and it stores [context+8]
+//                            = result struct + 0x1C = context+0x16C (0x4D3D56, 0x4D3D8E). The job
+//                            id is read only at 0x4D1537 and spawned only at 0x4D159E, so no other
+//                            context exists. Seen twice (#666, #662): rax held two packed floats
+//                            there, so the field was overwritten after the spawn (writer not
+//                            identified). The load and test run first; when rax is neither zero nor
+//                            rbx+0x16C, rax is zeroed and ZF set, so the game's own `je` skips the
+//                            store. Set 0 to keep the crash.
 // Unset D1_HITCH_HALT: no hitch detour; the game halts as on the console.
 
 #include <array>
@@ -135,6 +162,22 @@ constexpr std::array<u8, 8> StaleNodeSecondNext = {0x75, 0x08, 0x49, 0x0F,
                                                    0xBE, 0x5F, 0x20, 0x4C}; // jne +8; movsx rbx,..
 constexpr size_t StaleNodeBytes = 0x30;
 
+constexpr u64 HandleUnhookSite = 0x7D6AA6;
+constexpr std::array<u8, 5> HandleUnhookSpan = {0x46, 0x8B, 0x5C, 0xD0,
+                                                0x14}; // mov r11d,[rax+r10*8+0x14]
+constexpr std::array<u8, 6> HandleUnhookNext = {0x44, 0x89, 0xD8,
+                                                0xC1, 0xE8, 0x07}; // mov eax,r11d; shr eax,7
+constexpr u64 HandleUnhookIdOffset = 0x14;
+
+constexpr u64 CastOutSite = 0x20F34F;
+constexpr std::array<u8, 7> CastOutSpan = {0x48, 0x8B, 0x43, 0x08,
+                                           0x48, 0x85, 0xC0}; // mov rax,[rbx+8]; test rax,rax
+constexpr std::array<u8, 6> CastOutNext = {0x74, 0x05,        // je +5 (skips the store)
+                                           0x8B, 0x4D, 0xDC,  // mov ecx,[rbp-0x24]
+                                           0x89};             // mov [rax],ecx
+constexpr u64 CastOutOffset = 0x16C;
+constexpr u64 ZeroFlag = 0x40;
+
 bool g_skip_halt = false;
 alignas(16) std::array<u8, EntrySize> g_quiet_entry{}; // e+1 clear: the report-only branch
 alignas(16) std::array<u8, 32> g_sparrow_sink{};       // D1: safe write target when r13 == 0
@@ -144,6 +187,9 @@ std::atomic<int> g_handle_slot_loop_logs{0};
 std::atomic<int> g_handle_slot_obj_logs{0};
 alignas(16) std::array<u8, 0x40> g_stale_node_sink{}; // D1: zeroed node, flag byte +0x28 != 1
 std::atomic<int> g_stale_node_logs{0};
+alignas(16) u32 g_unhook_sink = 0xFFFFFFFF; // D1: the invalid handle the function rejects on entry
+std::atomic<int> g_handle_unhook_logs{0};
+std::atomic<int> g_cast_out_logs{0};
 
 template <typename T>
 T Read(u64 address) {
@@ -191,6 +237,21 @@ void PS4_SYSV_ABI OnHandleSlotNull2(D1DetourRegisters*, u64) {
     }
 }
 
+void PS4_SYSV_ABI OnCastOut(D1DetourRegisters* regs, u64) {
+    if (regs->rax == 0 || regs->rax == regs->rbx + CastOutOffset) {
+        return;
+    }
+    if (g_cast_out_logs.load(std::memory_order_relaxed) < 5 &&
+        g_cast_out_logs.fetch_add(1, std::memory_order_relaxed) < 5) {
+        LOG_WARNING(Core,
+                    "D1 cast-out guard: bad out pointer at eboot+0x20f34f (rax={:#x}, rbx={:#x}); "
+                    "skipping the store",
+                    regs->rax, regs->rbx);
+    }
+    regs->rax = 0;
+    regs->rflags |= ZeroFlag;
+}
+
 #ifdef _WIN32
 bool Readable(u64 address, size_t bytes);
 
@@ -230,6 +291,23 @@ void PS4_SYSV_ABI OnStaleNodeSecond(D1DetourRegisters* regs, u64) {
                     regs->r15);
     }
     regs->r15 = reinterpret_cast<u64>(g_stale_node_sink.data());
+}
+
+void PS4_SYSV_ABI OnHandleUnhook(D1DetourRegisters* regs, u64) {
+    const u64 id_address = regs->rax + regs->r10 * 8 + HandleUnhookIdOffset;
+    if (Readable(id_address, sizeof(u32))) {
+        return;
+    }
+    if (g_handle_unhook_logs.load(std::memory_order_relaxed) < 5 &&
+        g_handle_unhook_logs.fetch_add(1, std::memory_order_relaxed) < 5) {
+        LOG_WARNING(Core,
+                    "D1 handle-unhook guard: unreadable id array at eboot+0x7d6aa6 (rax={:#x}, "
+                    "r10={}); ending the unhook loop",
+                    regs->rax, regs->r10);
+    }
+    // The relocated load then reads the sink, and the loop ends after this pass.
+    regs->rax = reinterpret_cast<u64>(&g_unhook_sink) - regs->r10 * 8 - HandleUnhookIdOffset;
+    regs->r8 = (regs->r10 + 1) & 0xFFFFFFFF;
 }
 #endif
 
@@ -514,6 +592,19 @@ void Install() {
                            "eboot+0x935341 read a zeroed sink");
         }
     }
+    const char* uh = std::getenv("D1_HANDLE_UNHOOK_GUARD");
+    if (uh == nullptr || std::strcmp(uh, "0") != 0) {
+        const auto* next = reinterpret_cast<const u8*>(MemoryPatcher::g_eboot_address +
+                                                       HandleUnhookSite + HandleUnhookSpan.size());
+        if (std::memcmp(next, HandleUnhookNext.data(), HandleUnhookNext.size()) != 0 ||
+            !InstallD1Detour(HandleUnhookSite, HandleUnhookSpan, OnHandleUnhook, false)) {
+            LOG_ERROR(Core, "D1 handle-unhook guard: 56578 site eboot+0x7d6aa6 was not found; "
+                            "left alone");
+        } else {
+            LOG_INFO(Core, "D1 handle-unhook guard: unreadable id arrays at eboot+0x7d6aa6 end "
+                           "the unhook loop");
+        }
+    }
 #endif
     const char* hg = std::getenv("D1_HANDLE_SLOT_NULL_GUARD");
     if (hg == nullptr || std::strcmp(hg, "0") != 0) {
@@ -538,6 +629,19 @@ void Install() {
         } else {
             LOG_INFO(Core, "D1 handle-slot guard: null objects at eboot+0xd2348 take the "
                            "path at eboot+0xd234d");
+        }
+    }
+    const char* cg = std::getenv("D1_CAST_OUT_GUARD");
+    if (cg == nullptr || std::strcmp(cg, "0") != 0) {
+        const auto* next = reinterpret_cast<const u8*>(MemoryPatcher::g_eboot_address +
+                                                       CastOutSite + CastOutSpan.size());
+        if (std::memcmp(next, CastOutNext.data(), CastOutNext.size()) != 0 ||
+            !InstallD1Detour(CastOutSite, CastOutSpan, OnCastOut, true)) {
+            LOG_ERROR(Core, "D1 cast-out guard: 56578 site eboot+0x20f34f was not found; left "
+                            "alone");
+        } else {
+            LOG_INFO(Core, "D1 cast-out guard: out pointers other than context+0x16c at "
+                           "eboot+0x20f34f skip the store");
         }
     }
 }
