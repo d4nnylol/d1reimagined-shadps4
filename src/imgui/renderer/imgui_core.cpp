@@ -5,6 +5,9 @@
 #include <atomic>
 #include <bit>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <SDL3/SDL_events.h>
 #include <imgui.h>
 
@@ -35,6 +38,17 @@ static std::vector<ImGui::Layer*> layers;
 // frames.
 static std::deque<std::pair<bool, ImGui::Layer*>> change_layers{};
 static std::mutex change_layers_mutex{};
+static std::mutex imgui_input_mutex{};
+
+// D1: D1_IMGUI_INPUT_LOCK (default on, 0 = upstream) serialises ImGui's input-event queue between
+// the main thread (ProcessEvent) and the present thread (NewFrame).
+static bool D1InputLockEnabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("D1_IMGUI_INPUT_LOCK");
+        return v == nullptr || v[0] == 0 || std::strcmp(v, "0") != 0;
+    }();
+    return enabled;
+}
 
 static ImGuiID dock_id;
 static std::atomic<std::uint32_t> force_gamepad_input_capture_count{0};
@@ -179,7 +193,13 @@ void Shutdown(const vk::Device& device) {
 }
 
 bool ProcessEvent(SDL_Event* event) {
-    Sdl::ProcessEvent(event);
+    {
+        std::unique_lock input_lock{imgui_input_mutex, std::defer_lock};
+        if (D1InputLockEnabled()) {
+            input_lock.lock();
+        }
+        Sdl::ProcessEvent(event);
+    }
     switch (event->type) {
     // Don't block release/up events
     case SDL_EVENT_MOUSE_MOTION:
@@ -236,8 +256,14 @@ ImGuiID NewFrame(bool is_reusing_frame) {
         }
     }
 
-    Sdl::NewFrame(is_reusing_frame);
-    ImGui::NewFrame();
+    {
+        std::unique_lock input_lock{imgui_input_mutex, std::defer_lock};
+        if (D1InputLockEnabled()) {
+            input_lock.lock();
+        }
+        Sdl::NewFrame(is_reusing_frame);
+        ImGui::NewFrame();
+    }
     SetKeyOwner(ImGuiKey_GamepadFaceUp, ImHashStr("shadps4/pad"));
 
     ImGuiWindowFlags flags =
