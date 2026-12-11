@@ -13,6 +13,9 @@
 #ifdef _WIN32
 #include "common/ntapi.h"
 
+#include <mutex>
+#include <string>
+#include <unordered_set>
 #include <io.h>
 #include <share.h>
 #include <windows.h>
@@ -38,10 +41,13 @@ namespace {
 std::optional<FileInfo> GetFileInfoFromHandle(HANDLE handle) {
     BY_HANDLE_FILE_INFORMATION stat{};
     FILE_BASIC_INFO basic{};
-    if (!GetFileInformationByHandle(handle, &stat) ||
-        !GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic))) {
+    if (!GetFileInformationByHandle(handle, &stat)) {
         return std::nullopt;
     }
+    // Some hosts (Wine/Proton on external drives) fail this query; keep size and identity and
+    // report zero times instead of failing the whole stat.
+    const bool has_basic =
+        GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic)) != 0;
     FileInfo info{};
     FILE_ID_INFO id{};
     if (GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof(id))) {
@@ -59,10 +65,45 @@ std::optional<FileInfo> GetFileInfoFromHandle(HANDLE handle) {
         seconds = static_cast<s64>(ticks / 10'000'000) - 11'644'473'600;
         nanoseconds = static_cast<s64>(ticks % 10'000'000) * 100;
     };
-    set_time(basic.LastWriteTime, info.mtime_sec, info.mtime_nsec);
-    set_time(basic.LastAccessTime, info.atime_sec, info.atime_nsec);
-    set_time(basic.ChangeTime, info.ctime_sec, info.ctime_nsec);
+    if (has_basic) {
+        set_time(basic.LastWriteTime, info.mtime_sec, info.mtime_nsec);
+        set_time(basic.LastAccessTime, info.atime_sec, info.atime_nsec);
+        set_time(basic.ChangeTime, info.ctime_sec, info.ctime_nsec);
+    }
     return info;
+}
+
+// Used when the handle-based query fails: size from the path and a stable identity hashed from it.
+std::optional<FileInfo> GetFileInfoFromPath(const fs::path& path) {
+    std::error_code ec;
+    FileInfo info{};
+    info.is_directory = fs::is_directory(path, ec);
+    if (!info.is_directory) {
+        info.size = fs::file_size(path, ec);
+        if (ec) {
+            return std::nullopt;
+        }
+    }
+    info.identity.device = ~u64{0};
+    info.identity.file_lo = std::hash<std::wstring>{}(path.lexically_normal().native());
+    if (info.identity.file_lo == 0) {
+        info.identity.file_lo = 1;
+    }
+    return info;
+}
+
+// The fallback can run on every stat of the same file; warn once per path.
+void WarnPathStatFallback(const fs::path& path, const char* why) {
+    static std::mutex mutex;
+    static std::unordered_set<std::wstring> warned;
+    {
+        std::scoped_lock lock{mutex};
+        if (!warned.insert(path.native()).second) {
+            return;
+        }
+    }
+    LOG_WARNING(Common_Filesystem, "{} for {}, using path-based stat (warned once per file)", why,
+                PathToUTF8String(path));
 }
 
 #else
@@ -436,6 +477,10 @@ std::optional<FileInfo> GetFileInfo(const std::filesystem::path& path) {
     }
     const auto info = GetFileInfoFromHandle(handle);
     CloseHandle(handle);
+    if (!info) {
+        WarnPathStatFallback(path, "Handle-based stat failed");
+        return GetFileInfoFromPath(path);
+    }
     return info;
 #else
     struct stat stat{};
@@ -453,9 +498,14 @@ std::optional<FileInfo> IOFile::GetInfo() const {
 #ifdef _WIN32
     const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file)));
     if (handle == INVALID_HANDLE_VALUE) {
-        return std::nullopt;
+        WarnPathStatFallback(file_path, "No OS handle");
+        return GetFileInfoFromPath(file_path);
     }
-    return GetFileInfoFromHandle(handle);
+    if (const auto info = GetFileInfoFromHandle(handle)) {
+        return info;
+    }
+    WarnPathStatFallback(file_path, "Handle-based stat failed");
+    return GetFileInfoFromPath(file_path);
 #else
     struct stat stat{};
     if (::fstat(fileno(file), &stat) != 0) {
