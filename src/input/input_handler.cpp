@@ -1046,15 +1046,6 @@ void ActivateOutputsFromInputs() {
         // Check for input blockers
         ApplyMouseInputBlockers();
 
-        // Iterate over all inputs, and update their respecive outputs accordingly
-        for (auto& it : connections) {
-            // only update this when it's the correct pass
-            if (it.output->gamepad_id == i) {
-                it.output->AddUpdate(it.ProcessBinding());
-            }
-        }
-
-        // Update all outputs
         // D1_INPUT_BATCH=0|1: batch controller changes per pass so chorded bindings (e.g. L1+R1
         // Super) reach the game in one pad state. Defaults on with D1_PC_LAYOUT=1, off otherwise.
         static const bool d1_batch_enabled = [] {
@@ -1064,6 +1055,43 @@ void ActivateOutputsFromInputs() {
             }
             return D1PcLayout::Enabled();
         }();
+
+        // Iterate over all inputs, and update their respecive outputs accordingly
+        // D1: with D1_INPUT_BATCH, the Super key (one key bound to both L1 and R1, d1_pc_layout.h)
+        // presses both. A matched binding marks its keys used so less specific bindings skip them,
+        // which left F (l1 = f, r1 = f) pressing L1 alone, a grenade. Only for L1 and R1: an R1
+        // binding equal to an active L1 binding (or the reverse) this pass is active too; every
+        // other binding is as before.
+        std::vector<InputBinding*> d1_active;
+        for (auto& it : connections) {
+            // only update this when it's the correct pass
+            if (it.output->gamepad_id == i) {
+                const bool d1_button = d1_batch_enabled &&
+                                       it.binding.keys[0].type != InputType::Axis &&
+                                       (it.output->button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER ||
+                                        it.output->button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
+                bool d1_shared = false;
+                if (d1_button) {
+                    for (InputBinding* b : d1_active) {
+                        d1_shared |= b->keys[0] == it.binding.keys[0] &&
+                                     b->keys[1] == it.binding.keys[1] &&
+                                     b->keys[2] == it.binding.keys[2];
+                    }
+                }
+                if (d1_shared) {
+                    InputEvent event(it.binding.keys[0], true, static_cast<s8>(it.axis_param));
+                    it.output->AddUpdate(event);
+                    continue;
+                }
+                const InputEvent event = it.ProcessBinding();
+                if (d1_button && event.active) {
+                    d1_active.push_back(&it.binding);
+                }
+                it.output->AddUpdate(event);
+            }
+        }
+
+        // Update all outputs
         // (output_arrays has 9 entries, the controllers 5: the others never change a pad)
         GameController* const d1_pad =
             (d1_batch_enabled && i < 5) ? ControllerOutput::controllers[i] : nullptr;
