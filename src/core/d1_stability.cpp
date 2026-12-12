@@ -75,6 +75,26 @@
 //                            identified). The load and test run first; when rax is neither zero nor
 //                            rbx+0x16C, rax is zeroed and ZF set, so the game's own `je` skips the
 //                            store. Set 0 to keep the crash.
+//   D1_GROUND_CAST_INLINE=0  default on for 56578: the character ground probe (enqueue 0x4D12B0)
+//                            takes a record from a 64-record pool ([0x26AFA80], counter +0x18000)
+//                            and either casts at once (0x4D2B40, the path its stack records take)
+//                            or spawns the linear-cast job 0x20F2D0 into the record (context +0x70,
+//                            collector +0x1C0), adds it to the frame's probe group [0x26AFAE0] and
+//                            leaves the record for the drain 0x4CD6A0. The drain reads the
+//                            collector without waiting for that job, and the frame start 0x4CD570
+//                            zeroes the counter, so the next enqueue clears the record (memset
+//                            0x600 at 0x4D1378) and hands it out again. A job that ends after that
+//                            writes its hit count into a fresh, empty collector (the store the
+//                            cast-out guard catches; counts of 18 to 23 over a capacity of 16
+//                            with zeroed entries, the faults at 0x4D2EBF, 0x20F30C and 0xC5A2A9),
+//                            seen within minutes once many characters move (12 December, the Reef
+//                            with its idles playing). Why the job ends late is not proven (a probe
+//                            added after the group was started is one way). At 0x4D14FD
+//                            (`cmp byte [rbp-0x679],0`, then `je 0x4D151D` to the job) the zero
+//                            flag is cleared after the compare, so every probe casts at once on
+//                            its own thread and no job is left to finish late. The record is
+//                            still marked for the drain (0x4D15C3), which reads it as before.
+//                            Set 0 to keep the background jobs.
 // Unset D1_HITCH_HALT: no hitch detour; the game halts as on the console.
 
 #include <array>
@@ -176,6 +196,9 @@ constexpr std::array<u8, 6> CastOutNext = {0x74, 0x05,        // je +5 (skips th
                                            0x8B, 0x4D, 0xDC,  // mov ecx,[rbp-0x24]
                                            0x89};             // mov [rax],ecx
 constexpr u64 CastOutOffset = 0x16C;
+constexpr u64 GroundCastSite = 0x4D14FD;
+constexpr std::array<u8, 7> GroundCastSpan = {0x80, 0xBD, 0x87, 0xF9, 0xFF, 0xFF, 0x00};
+constexpr std::array<u8, 2> GroundCastNext = {0x74, 0x17}; // je 0x4D151D (the job)
 constexpr u64 ZeroFlag = 0x40;
 
 bool g_skip_halt = false;
@@ -250,6 +273,10 @@ void PS4_SYSV_ABI OnCastOut(D1DetourRegisters* regs, u64) {
     }
     regs->rax = 0;
     regs->rflags |= ZeroFlag;
+}
+
+void PS4_SYSV_ABI OnGroundCast(D1DetourRegisters* regs, u64) {
+    regs->rflags &= ~ZeroFlag;
 }
 
 #ifdef _WIN32
@@ -642,6 +669,18 @@ void Install() {
         } else {
             LOG_INFO(Core, "D1 cast-out guard: out pointers other than context+0x16c at "
                            "eboot+0x20f34f skip the store");
+        }
+    }
+    const char* gc = std::getenv("D1_GROUND_CAST_INLINE");
+    if (gc == nullptr || std::strcmp(gc, "0") != 0) {
+        const auto* next = reinterpret_cast<const u8*>(MemoryPatcher::g_eboot_address +
+                                                       GroundCastSite + GroundCastSpan.size());
+        if (std::memcmp(next, GroundCastNext.data(), GroundCastNext.size()) != 0 ||
+            !InstallD1Detour(GroundCastSite, GroundCastSpan, OnGroundCast, true)) {
+            LOG_ERROR(Core, "D1 ground cast: 56578 site eboot+0x4d14fd was not found; left alone");
+        } else {
+            LOG_INFO(Core, "D1 ground cast: character ground probes cast at once (eboot+0x4d14fd), "
+                           "no background job");
         }
     }
 }
